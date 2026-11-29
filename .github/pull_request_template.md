@@ -1,7 +1,7 @@
 ## What changed and why
 
-<!-- Describe the change and its purpose. -->
+<!-- Describe change and purpose. -->
 
 ## Verification
 
-<!-- List the checks you ran. Include a screenshot or clip if it helps demonstrate the change. -->
+<!-- List checks run. Add screenshots or clips when helpful. -->
