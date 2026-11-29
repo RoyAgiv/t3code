@@ -6,12 +6,12 @@ describe("buildRuntimeInstructions", () => {
     "provides workspace-independent execution guidance to %s",
     (harness) => {
       const instructions = buildRuntimeInstructions({ harness });
-      expect(instructions).toContain("When the user's request and active mode permit execution");
+      expect(instructions).toContain("Execute when user request and active mode permit");
       expect(instructions).toContain("Prefer native shell/process tools");
-      expect(instructions).toContain("distinct independently authorized route only for an otherwise permitted action");
+      expect(instructions).toContain("distinct independently authorized route only for permitted actions");
       expect(instructions).toContain("Never bypass a confirmed permission");
-      expect(instructions).toContain("compare the requested outcomes with observed results");
-      expect(instructions).toContain("not proof of task completion");
+      expect(instructions).toContain("compare requested outcomes with observed results");
+      expect(instructions).toContain("alone never establish completion");
       expect(instructions).toContain("finish unaffected work");
     },
   );

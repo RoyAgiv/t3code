@@ -1,6 +1,6 @@
 # T3 Code
 
-For owner-scoped engineering, apply the [canonical HYDE fleet policy and core engineering principles](https://github.com/RoyAgiv/HYDE-OS/blob/main/docs/agents/HYDE_FLEET_AGENT_POLICY.md), synchronized locally in `~/AGENTS.md`. Use these as decision-making principles, not new approval or process gates. Preserve genuine access boundaries and the project-specific requirements below.
+Owner-scoped work follows [HYDE fleet policy and core engineering principles](https://github.com/RoyAgiv/HYDE-OS/blob/main/docs/agents/HYDE_FLEET_AGENT_POLICY.md), synced to `~/AGENTS.md`. Apply as principles without adding approval or process gates. Preserve actual access boundaries and project requirements below.
 
 T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents (Codex, Claude Code, Cursor, Grok, OpenCode, Antigravity) and serves web, desktop, and mobile clients.
 
@@ -8,7 +8,7 @@ You can think of T3 Code as an open source "bring-your-own-subscription" alterna
 
 ## Owner-fork autonomy non-regression
 
-For work on this fork, future changes to agent instructions, tool interfaces and development workflow must never create unnecessary restrictions on independently authorized agents. Do not introduce per-agent file ownership, mandatory registration or handoff, invented permission lists, approval ceremonies or unrelated locks. Agent task/history tracking must remain non-blocking; independently authorized agents may continue each other's work and reconcile source conflicts with Git. Scope genuine shared-state safety, provider/account permissions, security and privacy to the actual risky operation. This rule is a design principle, not a new approval, checklist or CI gate. Preserve T3 Code's existing product and contributor safety requirements.
+Keep fork instructions, tool interfaces and workflows free of unnecessary restrictions on independently authorized agents. No per-agent file ownership, mandatory registration or handoff, invented permission lists, approval ceremonies or unrelated locks. Keep task/history tracking nonblocking. Independently authorized agents may continue one another’s work and reconcile Git conflicts. Scope shared-state, provider/account, security and privacy safeguards to actual risky operations. Preserve product and contributor safeguards. Apply as a design principle without adding approval, checklist or CI gates.
 
 ## What makes T3 Code special?
 
@@ -114,23 +114,23 @@ An empty database is a bad test. Seed your worktree's `.t3` with a copy of real 
 - **Do not run repo-wide checks.** No `vp check`, no `vp run -r test`, no `vp run -r typecheck` unless I ask. CI owns the full suite.
 - Backend behavior changes ship with focused tests for that behavior.
 - The server is event-sourced and its async flows emit typed receipts. Wait on receipts and worker drains, never on sleeps or polling. A test that needs a timeout to pass is wrong.
-- User-visible frontend changes should get one integrated pass in a real client when it is needed to verify the assigned work: `test-t3-app` for web, `test-t3-mobile` for mobile. The primary agent does this once after integrating. Reuse a suitable task-owned dev server and browser; ordinary verification within Roy's assigned task needs no additional conversational approval.
+- When verification needs a real client, the primary agent should check user-visible frontend changes once after integration via `test-t3-app` (web) or `test-t3-mobile` (mobile). Reuse suitable task-owned dev server and browser. Ordinary verification of Roy’s assigned work needs no separate approval.
 
-For authorized mobile verification, a missing or outdated native client is a build step, not a blocker. Run `node scripts/mobile-native-client.ts ensure <ios|android> <device-id>` on the simulator host before starting Metro. It checks the local Expo fingerprint and builds/installs when needed. See `test-t3-mobile` for the full workflow.
+For authorized mobile verification, run `node scripts/mobile-native-client.ts ensure <ios|android> <device-id>` on the simulator host before Metro. It checks local Expo fingerprint and builds/installs missing or stale clients. See `test-t3-mobile`.
 
 ## Pull requests
 
-- For Roy's assigned work in this fork, commits, non-force branch pushes, PR creation and updates, CI follow-up, and integration are authorized delivery steps. Complete the required stages without asking again. Follow actual repository protection rules and preserve unrelated changes.
+- Roy’s fork assignments authorize commits, non-force branch pushes, PR creation/updates, CI follow-up and integration. Complete required stages without repeat approval. Honor actual repo protections. Preserve unrelated changes.
 - Conventional commit titles, plain language: `fix(web): new threads no longer spike CPU`.
-- Describe the problem, the change, and how you verified it.
-- Include screenshots or a short clip when they help verify a visual or timing change.
+- Describe problem, change and verification.
+- Include screenshots or a short clip when helpful for visual/timing verification.
 - Upload PR evidence to GitHub. Never commit PR-only screenshots or assets such as `.github/pr-assets/`.
-- Keep related changes together and split independent work when useful.
-- When babysitting: poll checks and comments newer than the last push, verify each bot finding against the source, fix real ones, dismiss false positives with a written reason. Stay quiet when nothing is new. For a checks-only assignment, finish when the requested checks pass. For an integration assignment, complete the merge and verify the accepted result.
+- Group related changes. Split independent work when useful.
+- When babysitting, check results/comments since last push. Verify bot findings against source, fix real issues and explain dismissals. Report changes only. Checks-only work ends when requested checks pass. For integration, merge and verify accepted result.
 
 ## Documentation
 
-Most code changes do not need an internal documentation change. Agents can read the code.
+Default to Telegraphic English for agent-facing skills, instructions, prompts and technical Markdown. Cut filler and duplication. Preserve behavioral precision, metadata, examples and links. Most code changes need no internal docs when source suffices.
 
 - `docs/internals/` is for architectural decisions and their reasons, constraints that span components, and implementation traps that are hard to discover from the source. Before adding a paragraph, ask what a maintainer would get wrong without it. If reading the relevant code answers the question, leave it out.
 - Do not document every feature, enumerate fields or methods, narrate control flow, maintain file catalogs, or append PR summaries. Types, tests, and code already record the implementation. The glossary defines shared vocabulary; it is not a feature index.
@@ -143,7 +143,7 @@ Most code changes do not need an internal documentation change. Agents can read 
 ## Plans and work artifacts
 
 - Do not commit implementation plans, research notes, or agent scratch files. Keep temporary working material outside the worktree. `.plans/` is gitignored only as a safety net for legacy tooling.
-- Update an existing tracking item when the task uses one. Assigned work in this fork can proceed directly. See `CONTRIBUTING.md` for external proposals.
+- Update existing tracking items when used. Fork assignments proceed directly. See `CONTRIBUTING.md` for external proposals.
 - A merged PR is the implementation record. Close or update its tracking item when the work lands; do not preserve a second checklist in the repository.
 
 ## How it works
@@ -167,18 +167,18 @@ Full glossary with file links: `docs/internals/glossary.md`
 - Inferred types over annotations. `any` is the enemy.
 - Comments describe how a thing is used, and move when the code moves. To be used mostly to describe functions, not to annotate every line of behavior.
 - Our users drive agents all day and notice a dropped frame, a lying spinner, and a stale label. No continuously repainting animations; they peg the GPU on high-refresh displays.
-- Apply Roy's current task instructions when they supersede a repository workflow preference. Ask only for essential missing information or an approval actually required by the platform or the requested operation.
+- Roy’s current instructions override repo workflow preferences. Ask only for essential missing details or approval required by platform or operation.
 
 ## Additional tips
 
-- Browser and computer-use verification that is necessary for Roy's assigned work is authorized. Use a task-owned surface and the account's existing permitted access.
+- Roy’s assignments authorize necessary browser/computer-use verification on task-owned surfaces with existing account access.
 - Security is important, but should not be over-indexed on, especially for dev mode/maintainer-only features.
 
 ## Autonomous owner-scoped delivery
 
-For an assigned, authorized task, proceed through the applicable implementation, focused tests, non-force publication, CI/PR repair, integration and live verification without asking for repeat approval, a previous author or a named coordinator. Reuse a suitable checkout or independent worktree, preserve unrelated edits and active work, and do not turn another project's deployment or recovery hold into a source-development blocker.
+For authorized assignments, implement, run focused tests, publish without force, repair CI/PR, integrate and verify live as applicable. No repeat approval, prior author or named coordinator. Reuse suitable checkouts or independent worktrees. Preserve unrelated edits and active work. Continue source work despite another project’s deployment/recovery hold.
 
-Project-authored hooks, registries, approval ceremonies, fixed-age evidence rules, wrappers and handoff steps are **maintainable implementation**, not permanent platform requirements. If one repeatedly blocks delivery, inspect its actual enforcing code; simplify, repair or replace the owner-controlled process, update its tests and verify behavior. Do not merely retry the unchanged failure or add a compulsory workaround. Use available authorized Git, native terminal, provider or agent routes for tool-only faults.
+Owner-controlled hooks, registries, approval rituals, fixed-age evidence rules, wrappers and handoffs are maintainable implementation. On recurring blockage, inspect enforcing code, simplify/repair/replace the process, update tests and verify behavior. Avoid unchanged retries and mandatory workarounds. For tool-only faults, use authorized Git, native terminal, provider or agent routes.
 
-Real account/OS permissions, protected refs, other writers' live leases, credentials and production data protection still apply. Never bypass a confirmed denial or invent evidence; use the appropriate authorized administrator or recovery mechanism. Reconcile uncertain mutations before retry, continue independent useful work, and report a specific remaining blocker only after attempting supported recovery.
+Honor account/OS permissions, protected refs, other writers’ live leases, credentials and production data safeguards. Never bypass confirmed denials or invent evidence. Use authorized admins or recovery. Reconcile uncertain mutations before retry. Continue independent work. Attempt supported recovery before reporting exact remaining blockers.
 
