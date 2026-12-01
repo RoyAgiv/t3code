@@ -229,14 +229,8 @@ export const make = Effect.gen(function* () {
           args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
           maxOutputBytes: 64 * 1024,
         });
-        // Ignored files can contain secrets or local datasets. Dependency installs
-        // are reproducible; every other ignored path prevents automatic removal.
-        if (
-          ignored.stdoutTruncated ||
-          ignored.stdout
-            .split("\0")
-            .some((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry))
-        )
+        // Any ignored path may contain unique data, including dependency directories.
+        if (ignored.stdoutTruncated || ignored.stdout.split("\0").some((entry) => entry !== ""))
           return;
         const old =
           !deleted &&
@@ -336,9 +330,7 @@ export const make = Effect.gen(function* () {
         });
         if (
           finalIgnored.stdoutTruncated ||
-          finalIgnored.stdout
-            .split("\0")
-            .some((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry))
+          finalIgnored.stdout.split("\0").some((entry) => entry !== "")
         )
           return;
         const current = resolveWorktreeCleanup(
