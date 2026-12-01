@@ -16,6 +16,11 @@ import * as Schema from "effect/Schema";
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
+import {
+  externalScratchConfig,
+  isExternalStoragePath,
+  verifyExternalScratch,
+} from "../project/ExternalScratch.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
@@ -75,11 +80,17 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     function* (thread: WorktreeThread, folder: string) {
       if (path.resolve(folder) !== folder || (yield* fileSystem.exists(folder))) return;
       const project = Option.getOrUndefined(yield* projects.getById(thread.projectId));
-      if (project === undefined || path.dirname(folder) !== path.resolve(project.workspaceRoot))
-        return;
-      const root = scratchFolderRoot(serverConfig.baseDir, path);
-      const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
-      if (path.dirname(folder) !== root && path.dirname(folder) !== realRoot) return;
+      if (project === undefined) return;
+      const roots = [
+        scratchFolderRoot(serverConfig.baseDir, path),
+        path.resolve(serverConfig.baseDir, "scratch"),
+      ];
+      const matches = yield* Effect.forEach(roots, (root) =>
+        fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)),
+      );
+      if (!roots.includes(path.dirname(folder)) && !matches.includes(path.dirname(folder))) return;
+      const projectRoot = path.resolve(project.workspaceRoot);
+      if (!roots.includes(projectRoot) && !matches.includes(projectRoot)) return;
       yield* Effect.logWarning("recreating missing scratch folder", {
         threadId: thread.id,
         folder,
@@ -196,6 +207,31 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
   return Effect.fn("restoreMissingWorktree")(function* (thread: WorktreeThread) {
     const { worktreePath, branch } = thread;
     if (worktreePath === null) return;
+    const external = externalScratchConfig(
+      typeof serverConfig.baseDir === "string" ? serverConfig.baseDir : undefined,
+    );
+    if (external !== null) {
+      const roots = [external.root, ...(external.worktreesRoot ? [external.worktreesRoot] : [])];
+      let guardedRoot: string | undefined;
+      for (const root of roots) {
+        const matches = yield* Effect.tryPromise({
+          try: () => isExternalStoragePath(root, worktreePath),
+          catch: (cause) =>
+            new WorktreeRecreateError({ worktreePath, branch: branch ?? "scratch", cause }),
+        });
+        if (matches) {
+          guardedRoot = root;
+          break;
+        }
+      }
+      if (guardedRoot) {
+        yield* Effect.tryPromise({
+          try: () => verifyExternalScratch({ ...external, root: guardedRoot }),
+          catch: (cause) =>
+            new WorktreeRecreateError({ worktreePath, branch: branch ?? "scratch", cause }),
+        });
+      }
+    }
     if (branch === null) return yield* recreateScratchFolder(thread, worktreePath);
     // A task folder can miss one repository's worktree while the thread's own folder is there.
     const taskFolder = yield* taskFolders.find(worktreePath).pipe(Effect.orElseSucceed(() => null));

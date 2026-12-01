@@ -52,6 +52,11 @@ import {
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import {
+  externalScratchConfig,
+  isExternalStoragePath,
+  verifyExternalScratch,
+} from "../project/ExternalScratch.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -826,10 +831,15 @@ const make = Effect.gen(function* () {
     taskPlan: TaskFolderPlan,
     branch: string,
   ) {
+    const setting = (yield* settings.getSettings.pipe(
+      Effect.orElseSucceed(() => ({ worktreesDirectory: "" })),
+    )).worktreesDirectory;
+    const external = externalScratchConfig(
+      typeof config.baseDir === "string" ? config.baseDir : undefined,
+    );
     const parent = resolveWorktreesDirectory(
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
-        .worktreesDirectory,
-      config.worktreesDir,
+      setting,
+      external?.worktreesRoot ?? config.worktreesDir,
       path,
       yield* HostProcess.HomeDirectory,
     );
@@ -838,6 +848,19 @@ const make = Effect.gen(function* () {
         operation: "create",
         detail:
           "The worktree location must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.",
+      });
+    }
+    if (
+      external?.worktreesRoot &&
+      (yield* Effect.promise(() => isExternalStoragePath(external.worktreesRoot!, parent)))
+    ) {
+      yield* Effect.tryPromise({
+        try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
+        catch: (cause) =>
+          new TaskFolderError({
+            operation: "create",
+            detail: `External worktree storage is unavailable: ${String(cause)}`,
+          }),
       });
     }
     const hash = yield* digest.digest(

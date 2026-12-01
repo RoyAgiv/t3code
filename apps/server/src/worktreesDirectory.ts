@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 
 import * as ServerConfig from "./config.ts";
+import { externalScratchConfig } from "./project/ExternalScratch.ts";
 import * as ServerSettings from "./serverSettings.ts";
 
 /** Null for filesystem roots or settings not absolute on this host, including synced foreign-platform paths. */
@@ -73,13 +74,17 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
         previousWorktreesDirectories: [],
       })),
     );
+    const directories = managedWorktreesDirectories(
+      settings,
+      serverConfig.worktreesDir,
+      path,
+      yield* HostProcess.HomeDirectory,
+    );
+    const external = externalScratchConfig(
+      typeof serverConfig.baseDir === "string" ? serverConfig.baseDir : undefined,
+    );
     const roots = yield* Effect.forEach(
-      managedWorktreesDirectories(
-        settings,
-        serverConfig.worktreesDir,
-        path,
-        yield* HostProcess.HomeDirectory,
-      ),
+      external?.worktreesRoot ? [...directories, external.worktreesRoot] : directories,
       realLocation,
     );
     const candidate = yield* realLocation(worktreePath);

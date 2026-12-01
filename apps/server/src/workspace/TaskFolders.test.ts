@@ -106,6 +106,51 @@ const withState = <A, E>(
   return test(state).pipe(Effect.provide(layerFor(state, policy)), Effect.scoped);
 };
 
+it.live("refuses task-folder allocation when external storage is unavailable", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, worktreeCount } = yield* fixture;
+      const fs = yield* Effect.promise(() => import("node:fs/promises"));
+      const shop = yield* repository("shop");
+      const api = yield* repository("shop/api");
+      state.workspaceRoot = shop;
+      state.trackedFolders = tracked(api);
+      const scratch = path.join(tmp, "external-scratch");
+      const worktrees = path.join(tmp, "external-worktrees");
+      const helper = path.join(tmp, "status.cjs");
+      yield* Effect.promise(() => fs.mkdir(scratch));
+      yield* Effect.promise(() => fs.mkdir(worktrees));
+      yield* Effect.promise(() =>
+        fs.writeFile(helper, `console.log(${JSON.stringify(JSON.stringify({ ok: false }))})`),
+      );
+      const vars = {
+        T3CODE_EXTERNAL_SCRATCH_ROOT: scratch,
+        T3CODE_EXTERNAL_WORKTREES_ROOT: worktrees,
+        T3CODE_STORAGE_NODE: process.execPath,
+        T3CODE_STORAGE_HELPER: helper,
+        T3CODE_STORAGE_VOLUME_UUID: "C179E497-B0E8-4B95-A673-61FF4E7A27C7",
+      };
+      const saved = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
+      Object.assign(process.env, vars);
+      yield* Effect.gen(function* () {
+        const failure = yield* create("feature").pipe(Effect.flip);
+        assert.include(failure.detail, "External worktree storage is unavailable");
+        assert.equal(yield* worktreeCount(shop), 1);
+        assert.equal(yield* worktreeCount(api), 1);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            for (const [key, value] of Object.entries(saved)) {
+              if (value === undefined) delete process.env[key];
+              else process.env[key] = value;
+            }
+          }),
+        ),
+      );
+    }),
+  ),
+);
+
 it.live("lays a plain wrapper out as links around its repositories' worktrees", () =>
   withState((state) =>
     Effect.gen(function* () {
