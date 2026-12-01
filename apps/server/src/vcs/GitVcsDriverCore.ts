@@ -6716,7 +6716,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const externalTarget = externalScratchConfig(typeof baseDir === "string" ? baseDir : undefined);
     if (
       externalTarget?.worktreesRoot &&
-      isExternalStoragePath(externalTarget.worktreesRoot, worktreePath)
+      (yield* Effect.promise(() =>
+        isExternalStoragePath(externalTarget.worktreesRoot!, worktreePath),
+      ))
     ) {
       yield* Effect.tryPromise({
         try: () =>

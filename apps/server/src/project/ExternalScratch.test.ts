@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { externalScratchConfig, verifyExternalScratch } from "./ExternalScratch.ts";
+import {
+  externalScratchConfig,
+  isExternalStoragePath,
+  verifyExternalScratch,
+} from "./ExternalScratch.ts";
 
 const uuid = "C179E497-B0E8-4B95-A673-61FF4E7A27C7";
 
@@ -76,6 +80,9 @@ describe("external scratch storage", () => {
     await status({ ok: true, volumeUUID: uuid, mountPath: mount, mountLine: "test" });
     const link = NodePath.join(mount, "link");
     await NodeFSP.symlink(root, link);
+    await expect(isExternalStoragePath(root, NodePath.join(link, "missing"))).resolves.toBe(true);
+    await NodeFSP.rm(root, { recursive: true });
+    await expect(isExternalStoragePath(root, NodePath.join(link, "missing"))).resolves.toBe(true);
     await expect(verifyExternalScratch({ ...config, root: link })).rejects.toThrow();
     await expect(
       verifyExternalScratch({ ...config, root: NodePath.join(mount, "missing") }),

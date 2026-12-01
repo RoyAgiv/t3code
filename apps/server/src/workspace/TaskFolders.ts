@@ -850,7 +850,10 @@ const make = Effect.gen(function* () {
           "The worktree location must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.",
       });
     }
-    if (external?.worktreesRoot && isExternalStoragePath(external.worktreesRoot, parent)) {
+    if (
+      external?.worktreesRoot &&
+      (yield* Effect.promise(() => isExternalStoragePath(external.worktreesRoot!, parent)))
+    ) {
       yield* Effect.tryPromise({
         try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
         catch: (cause) =>

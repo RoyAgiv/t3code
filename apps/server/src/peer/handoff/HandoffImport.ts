@@ -89,7 +89,10 @@ const make = Effect.gen(function* () {
           "This environment's worktree location is not usable. Fix it in Settings → Storage.",
       });
     }
-    if (external?.worktreesRoot && isExternalStoragePath(external.worktreesRoot, parent)) {
+    if (
+      external?.worktreesRoot &&
+      (yield* Effect.promise(() => isExternalStoragePath(external.worktreesRoot!, parent)))
+    ) {
       yield* Effect.tryPromise({
         try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
         catch: () =>

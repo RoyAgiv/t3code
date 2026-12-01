@@ -16,7 +16,11 @@ import * as Schema from "effect/Schema";
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
-import { externalScratchConfig, verifyExternalScratch } from "../project/ExternalScratch.ts";
+import {
+  externalScratchConfig,
+  isExternalStoragePath,
+  verifyExternalScratch,
+} from "../project/ExternalScratch.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
@@ -208,15 +212,18 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     );
     if (external !== null) {
       const roots = [external.root, ...(external.worktreesRoot ? [external.worktreesRoot] : [])];
-      const guardedRoot = roots.find((root) => {
-        const relative = path.relative(root, worktreePath);
-        return (
-          relative &&
-          relative !== ".." &&
-          !relative.startsWith(".." + path.sep) &&
-          !path.isAbsolute(relative)
-        );
-      });
+      let guardedRoot: string | undefined;
+      for (const root of roots) {
+        const matches = yield* Effect.tryPromise({
+          try: () => isExternalStoragePath(root, worktreePath),
+          catch: (cause) =>
+            new WorktreeRecreateError({ worktreePath, branch: branch ?? "scratch", cause }),
+        });
+        if (matches) {
+          guardedRoot = root;
+          break;
+        }
+      }
       if (guardedRoot) {
         yield* Effect.tryPromise({
           try: () => verifyExternalScratch({ ...external, root: guardedRoot }),

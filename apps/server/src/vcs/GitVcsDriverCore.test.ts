@@ -8540,6 +8540,15 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               })
               .pipe(Effect.flip);
             assert.include(direct.detail, "External worktree storage is unavailable");
+            const alias = NodePath.join(mount, "worktrees-alias");
+            NodeFS.symlinkSync(worktrees, alias);
+            const aliased = yield* driver
+              .createWorktree(
+                { cwd, path: null, refName: initialBranch, newRefName: "external-alias" },
+                { worktreesDirectory: alias },
+              )
+              .pipe(Effect.flip);
+            assert.include(aliased.detail, "External worktree storage is unavailable");
             const local = yield* makeTmpDir("local-worktree-exception-");
             const allowed = yield* driver.createWorktree(
               { cwd, path: null, refName: initialBranch, newRefName: "local-exception" },

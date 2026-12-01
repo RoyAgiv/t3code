@@ -114,13 +114,51 @@ export async function verifyExternalScratch(
   }
 }
 
-/** Include the root itself and descendants; inputs are absolute normalized paths. */
-export function isExternalStoragePath(root: string, candidate: string): boolean {
-  const relative = NodePath.relative(root, candidate);
-  return (
-    relative === "" ||
-    (relative !== ".." &&
-      !relative.startsWith(".." + NodePath.sep) &&
-      !NodePath.isAbsolute(relative))
-  );
+/** Resolve existing ancestors and dangling links without creating anything. */
+async function canonicalLocation(candidate: string, depth = 0): Promise<string> {
+  if (depth > 40) throw new Error("Too many symbolic links");
+  try {
+    return await NodeFSP.realpath(candidate);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  try {
+    const stat = await NodeFSP.lstat(candidate);
+    if (stat.isSymbolicLink()) {
+      const target = await NodeFSP.readlink(candidate);
+      return canonicalLocation(NodePath.resolve(NodePath.dirname(candidate), target), depth + 1);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const parent = NodePath.dirname(candidate);
+  if (parent === candidate) return candidate;
+  return NodePath.join(await canonicalLocation(parent, depth + 1), NodePath.basename(candidate));
+}
+
+/** Match aliases, including dangling links after unmount, without writing to them. */
+export async function isExternalStoragePath(root: string, candidate: string): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const [canonicalRoot, canonicalCandidate] = await Promise.race([
+      Promise.all([canonicalLocation(root), canonicalLocation(candidate)]),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Storage path check timed out")), 5_000);
+      }),
+    ]);
+    // Conservative case folding prevents an alias from bypassing the guard on
+    // case-insensitive macOS and Windows volumes.
+    const relative = NodePath.relative(
+      canonicalRoot.toLowerCase(),
+      canonicalCandidate.toLowerCase(),
+    );
+    return (
+      relative === "" ||
+      (relative !== ".." &&
+        !relative.startsWith(".." + NodePath.sep) &&
+        !NodePath.isAbsolute(relative))
+    );
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
