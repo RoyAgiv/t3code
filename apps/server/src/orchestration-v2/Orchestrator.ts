@@ -4412,13 +4412,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     ) {
-      const thread = yield* projectionStore
-        .getThread(command.threadId)
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
-          ),
-        );
+      const mapReadError = Effect.mapError(
+        (cause: unknown) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+      );
+      const thread = yield* projectionStore.getThread(command.threadId).pipe(mapReadError);
       const { others = [], wake, ...primary } = command;
       const entries = [
         { ...primary, includesRemarks: wake?.includesRemarks },
@@ -4463,6 +4460,73 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       for (const { entry } of entries) {
         const { includesRemarks: _, ...mutation } = entry;
         yield* dispatchThreadMutation(mutation, events, effects);
+      }
+      const changedHeads = entries.flatMap(({ entry, link, key }, index) => {
+        const next = entry.watch;
+        if (
+          outdated[index] ||
+          next === null ||
+          next.headSha === null ||
+          link?.watch?.headSha == null ||
+          next.headSha === link.watch.headSha
+        ) {
+          return [];
+        }
+        return [{ ...key, startedAt: entry.startedAt, headSha: next.headSha }];
+      });
+      if (changedHeads.length > 0) {
+        const { runs } = yield* projectionStore
+          .getThreadRecords(command.threadId, ["runs"], {
+            runStatuses: ["queued"],
+          })
+          .pipe(mapReadError);
+        if (runs.length > 0) {
+          const { messages } = yield* projectionStore
+            .getThreadRecords(command.threadId, ["messages"], {
+              messageIds: runs.map((run) => run.userMessageId),
+              monitorNotificationsOnly: true,
+            })
+            .pipe(mapReadError);
+          const obsolete = new Set(
+            messages
+              .filter((message) => {
+                const stamps = monitorPullRequestStamps(message.notification?.source);
+                // Null-head remarks, terminal wakes and other current sections still have news.
+                return (
+                  stamps.length > 0 &&
+                  stamps.every(
+                    (stamp) =>
+                      stamp.headSha !== null &&
+                      stamp.watchEnded !== true &&
+                      changedHeads.some(
+                        (head) =>
+                          head.startedAt === stamp.watchStartedAt &&
+                          head.headSha !== stamp.headSha &&
+                          threadPullRequestKeysEqual(head, stamp),
+                      ),
+                  )
+                );
+              })
+              .map((message) => message.id),
+          );
+          const cancelled = runs.filter((run) => obsolete.has(run.userMessageId));
+          if (cancelled.length > 0) {
+            const projection = yield* projectionStore
+              .getThreadRecords(command.threadId, ["nodes", "attempts"], {
+                nodeIds: cancelled.flatMap((run) =>
+                  run.rootNodeId === null ? [] : [run.rootNodeId],
+                ),
+                attemptIds: cancelled.flatMap((run) =>
+                  run.activeAttemptId === null ? [] : [run.activeAttemptId],
+                ),
+              })
+              .pipe(mapReadError);
+            const now = yield* DateTime.now;
+            for (const run of cancelled) {
+              yield* emitQueuedRunCancellation({ command, events, projection, run, now });
+            }
+          }
+        }
       }
       if (wake === undefined || outdated[0]) return;
       const { sections, ...wakeMessage } = wake;

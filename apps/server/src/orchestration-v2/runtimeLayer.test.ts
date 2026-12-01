@@ -4895,6 +4895,75 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       return { threadId, activeRun, wakeRun };
     });
 
+  it.effect("cancels obsolete PR-head wakes at the producer while retaining their records", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { threadId, activeRun, wakeRun } = yield* queuedWatchWake("pr-watch-coalesce");
+      const key = { host: "github.com", repository: "pingdotgg/t3code", number: 7 };
+      const watch = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch;
+      assert.isDefined(watch);
+      const notification = {
+        source: { kind: "monitor" as const },
+        outcome: "updated" as const,
+        summary: "#7 status",
+      };
+      const sync = (
+        id: string,
+        next: typeof watch | null,
+        options: { includesRemarks?: boolean; notify?: boolean } = {},
+      ) =>
+        orchestrator.dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make(id),
+          threadId,
+          ...key,
+          startedAt: watch.startedAt,
+          watch: next,
+          ...(next === null ? { endedWatch: { ...watch, headSha: "new-head" } } : {}),
+          ...(options.notify === false
+            ? {}
+            : {
+                wake: {
+                  messageId: MessageId.make(id),
+                  text: id,
+                  notification,
+                  ...(options.includesRemarks === true ? { includesRemarks: true } : {}),
+                },
+              }),
+        });
+      yield* sync("pr-watch-coalesce-review", watch, { includesRemarks: true });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("pr-watch-coalesce-continuation"),
+        threadId,
+        messageId: MessageId.make("pr-watch-coalesce-continuation"),
+        text: "Continue this work when the current run finishes.",
+        createdBy: "user",
+        creationSource: "web",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+      });
+
+      // A push can obsolete the old head even when the new checks are still pending.
+      const newWatch = { ...watch, headSha: "new-head", checksPending: true };
+      yield* sync("pr-watch-coalesce-push", newWatch, { notify: false });
+      yield* sync("pr-watch-coalesce-new", newWatch);
+      yield* sync("pr-watch-coalesce-merge", null);
+
+      const { runs, messages } = yield* orchestrator.getThreadRecords(threadId, [
+        "runs",
+        "messages",
+      ]);
+      const state = (id: string) => runs.find((run) => run.userMessageId === id)?.status;
+      assert.equal(state(wakeRun.userMessageId), "cancelled");
+      assert.isTrue(messages.some((message) => message.id === wakeRun.userMessageId));
+      assert.equal(state(activeRun.userMessageId), "starting");
+      for (const kind of ["review", "continuation", "new", "merge"]) {
+        assert.equal(state(`pr-watch-coalesce-${kind}`), "queued");
+      }
+    }),
+  );
+
   // regression: #29898 settle on merge cancelled a watch wake queued behind the finished run
   it.effect("automatic settlement refuses a held wake only within the queued-turn grace", () =>
     Effect.gen(function* () {
