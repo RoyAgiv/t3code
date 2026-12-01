@@ -54,36 +54,17 @@ t3 thread list
 - Pass `--worktree <base-branch>`, `--title` / `--generate-title`, `--provider <id> --model <slug>`, `--option id=value` (e.g. `reasoningEffort=high` for Codex, `effort=high` for Claude), or `-` to read the prompt from stdin.
 - `--wait` prints the reply and exits `1` on failure/stop or `2` when waiting for user input. Add `--json` for structured output including the thread ID.
 
-### Complete owner-local thread controls
+### Owner-local MCP stdio
 
-`t3 thread capabilities --json` reports the `t3-local-thread/v1` interface, the
-local environment ID and available control names. `t3 thread call - --json`
-reads one JSON request from stdin:
+On the server machine, `t3 mcp` exposes the running environment's native MCP
+catalog over stdin/stdout without OAuth. It uses the same owner-local session
+as `t3 thread`, keeps the credential inside the process, and revokes it when
+the stdio connection ends. `--base-dir` selects a local T3 data directory;
+there is no caller-supplied remote URL or bearer token.
 
-```json
-{
-  "environmentId": "<local environment>",
-  "tool": "t3_thread_send",
-  "arguments": {
-    "threadId": "<thread>",
-    "message": "Continue with the corrected requirement",
-    "mode": "steer",
-    "clientRequestId": "<stable command ID>"
-  }
-}
-```
-
-The CLI reuses the short-lived owner session used by `thread start` and `send`,
-revokes it on exit, verifies the environment before dispatch, and leaves tool
-argument validation and permissions to the server. Requests cannot redirect to
-a linked environment. The interface covers launch, follow-ups, steering, queue
-management, user questions, model selection, interruptions, organization and
-observation. It excludes authentication management and tools requiring an active
-agent turn. No OAuth approval or exported bearer credential is needed.
-
-A failed or disconnected mutation has an uncertain outcome. Observe the original
-thread before deciding what happened; never switch transports or blindly resend.
-Native retry keys are scoped to the short-lived MCP session, so the same key in
-a later CLI invocation does not establish deduplication. Automation spanning CLI
-invocations must retain durable command receipts and refuse uncertain replays.
-The CLI does not retry a mutation.
+Reuse the connection for multiple tool calls. This avoids repeated CLI startup,
+retains native schemas and keeps request identity stable within the session.
+Provider permissions and linked-environment grants still apply. In-turn-only
+tools still require an active T3 agent turn. After a disconnect, observe any
+uncertain mutation before considering another dispatch; request keys are scoped
+to the session, so a new stdio process cannot establish cross-session replay.

@@ -239,6 +239,7 @@ export const installCommand = Command.make("install").pipe(
 const minorRelease = (version: string) => version.split(".").slice(0, 2).join(".");
 
 const SKIPPED_ARGUMENTS = new Set([
+  "mcp",
   "help",
   "--help",
   "-h",

@@ -19,24 +19,21 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as References from "effect/References";
 import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
-import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
+import { Argument, Command, Flag } from "effect/cli";
 
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
-import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import { projectLocationFlags } from "./config.ts";
+import { ThreadServerNotRunningError, withOwnerMcpSession } from "./ownerMcpSession.ts";
+export { ThreadServerNotRunningError } from "./ownerMcpSession.ts";
 
 /**
  * Short enough that a run which stops to ask the user something is noticed
@@ -55,16 +52,6 @@ const TERMINAL_RUN_STATUSES = new Set<OrchestratorMcpThreadRun["status"]>([
 const READ_PAGE_LIMIT = 100;
 const READ_ITEM_MAX_CHARS = 20_000;
 const TITLE_MAX_CHARS = 80;
-
-export class ThreadServerNotRunningError extends Schema.TaggedError<ThreadServerNotRunningError>()(
-  "ThreadServerNotRunningError",
-  { baseDir: Schema.String },
-) {
-  override readonly [Runtime.errorReported] = false;
-  override get message(): string {
-    return `No running T3 Code server uses ${this.baseDir}. Start T3 Code, then retry.`;
-  }
-}
 
 export class ThreadServerUnreachableError extends Schema.TaggedError<ThreadServerUnreachableError>()(
   "ThreadServerUnreachableError",
@@ -246,10 +233,7 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
 };
 export type ThreadTools = ReturnType<typeof makeThreadTools>;
 
-/**
- * Signs in as a short-lived MCP client of the running server, the same way an
- * outside agent does, and revokes that session when the command ends.
- */
+/** Same owner authentication for one-shot thread commands and MCP stdio. */
 export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function* <A, E, R>(
   flags: {
     readonly baseDir: Option.Option<string>;
@@ -258,43 +242,20 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
   },
   run: (tools: ThreadTools) => Effect.Effect<A, E, R>,
 ) {
-  const logLevel = yield* GlobalFlag.LogLevel;
-  const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
-  const minimumLogLevel = flags.json ? "Error" : config.logLevel;
-  return yield* Effect.gen(function* () {
-    const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
-    if (Option.isNone(runtimeState)) {
-      return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
-    }
-    const origin = runtimeState.value.origin;
-    const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-    const issued = yield* Effect.acquireRelease(
-      environmentAuth.issueMcpClientSession({
-        label: flags.clientLabel ?? "t3 thread cli",
-        // The CLI runs as the machine's owner. New threads still start at
-        // the project's default mode, never at this ceiling by default.
-        access: "full-access",
-        peerLink: false,
-        client: { deviceType: "bot" },
-      }),
-      (session) =>
-        environmentAuth.revokeSession(session.sessionId).pipe(Effect.ignore({ log: true })),
-    );
-    const session = yield* mcpToolSession({
-      endpoint: new URL("/mcp", origin).href,
-      authorization: `Bearer ${issued.token}`,
-      clientName: "t3-thread-cli",
-    }).pipe(Effect.mapError((cause) => new ThreadServerUnreachableError({ origin, cause })));
-    return yield* run(makeThreadTools(session, origin));
-  }).pipe(
-    Effect.scoped,
-    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
-    Effect.provide(
-      EnvironmentAuth.layerRuntime.pipe(
-        Layer.provide(ServerConfig.layer(config)),
-        Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
-      ),
-    ),
+  return yield* withOwnerMcpSession(
+    flags,
+    Effect.fn("cli.thread.session")(function* (connection) {
+      const session = yield* mcpToolSession({
+        endpoint: connection.endpoint,
+        authorization: connection.authorization,
+        clientName: "t3-thread-cli",
+      }).pipe(
+        Effect.mapError(
+          (cause) => new ThreadServerUnreachableError({ origin: connection.origin, cause }),
+        ),
+      );
+      return yield* run(makeThreadTools(session, connection.origin));
+    }),
   );
 });
 
@@ -1177,100 +1138,9 @@ const threadShowCommand = Command.make("show", {
   ),
 );
 
-/** Local automation uses the same short-lived owner session as start/send. */
-const localThreadTools = [
-  "t3_environment_read",
-  "t3_project_list",
-  "t3_thread_list",
-  "t3_thread_read",
-  "t3_thread_launch",
-  "t3_thread_send",
-  "t3_thread_interrupt",
-  "t3_thread_wait",
-  "t3_queue",
-  "t3_pending_request",
-  "t3_thread_configure",
-  "t3_thread_organize",
-  "t3_thread_transfer",
-  "orchestrator_capabilities",
-] as const;
-
-const localCallInput = Schema.Struct({
-  environmentId: TrimmedNonEmptyString,
-  tool: Schema.Literals(localThreadTools),
-  arguments: Schema.Record(Schema.String, Schema.Json),
-});
-
-const threadCapabilitiesCommand = Command.make("capabilities", {
-  ...projectLocationFlags,
-  json: jsonFlag,
-}).pipe(
-  Command.withDescription("Describe the owner-local automation interface without OAuth."),
-  Command.withHandler((flags) =>
-    withThreadTools(
-      flags,
-      Effect.fn("cli.thread.capabilities")(function* (tools) {
-        const environment = yield* tools.call(
-          "t3_environment_read",
-          {},
-          Schema.Struct({
-            environmentId: TrimmedNonEmptyString,
-          }),
-        );
-        yield* printJson({
-          interface: "t3-local-thread/v1",
-          environmentId: environment.environmentId,
-          tools: localThreadTools,
-        });
-      }),
-    ).pipe(reportThreadErrors),
-  ),
-);
-
-const threadCallCommand = Command.make("call", {
-  ...projectLocationFlags,
-  input: Argument.String("input").pipe(Argument.withDescription("JSON request, or - for stdin.")),
-  json: jsonFlag,
-}).pipe(
-  Command.withDescription("Call a thread control on this host using a short-lived owner session."),
-  Command.withHandler((flags) =>
-    Effect.gen(function* () {
-      const text = yield* readMessageArgument(flags.input);
-      const input = yield* Schema.decodeEffect(Schema.fromJsonString(localCallInput))(text).pipe(
-        Effect.mapError(() => new ThreadUsageError({ detail: "Invalid local thread request." })),
-      );
-      // This interface is host-local. Linked environments keep their own authorization.
-      if ("environmentId" in input.arguments) {
-        return yield* new ThreadUsageError({
-          detail: "Local calls cannot select another environment.",
-        });
-      }
-      yield* withThreadTools(
-        flags,
-        Effect.fn("cli.thread.localCall")(function* (tools) {
-          const environment = yield* tools.call(
-            "t3_environment_read",
-            {},
-            Schema.Struct({
-              environmentId: TrimmedNonEmptyString,
-            }),
-          );
-          if (environment.environmentId !== input.environmentId) {
-            return yield* new ThreadUsageError({ detail: "The local T3 environment changed." });
-          }
-          // One dispatch; refusal or transport uncertainty never triggers another call.
-          yield* printJson(yield* tools.call(input.tool, input.arguments, Schema.Json));
-        }),
-      );
-    }).pipe(reportThreadErrors),
-  ),
-);
-
 export const threadCommand = Command.make("thread").pipe(
   Command.withDescription("Start, message, and read threads on the running server."),
   Command.withSubcommands([
-    threadCapabilitiesCommand,
-    threadCallCommand,
     threadListCommand,
     threadStartCommand,
     threadSendCommand,
