@@ -15,7 +15,11 @@ import * as ServerConfig from "../../config.ts";
 import type * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../../worktreesDirectory.ts";
-import { externalScratchConfig, verifyExternalScratch } from "../../project/ExternalScratch.ts";
+import {
+  externalScratchConfig,
+  isExternalStoragePath,
+  verifyExternalScratch,
+} from "../../project/ExternalScratch.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 
 /**
@@ -72,16 +76,6 @@ const make = Effect.gen(function* () {
     const external = externalScratchConfig(
       typeof config.baseDir === "string" ? config.baseDir : undefined,
     );
-    if (worktreesSetting === "" && external?.worktreesRoot) {
-      yield* Effect.tryPromise({
-        try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
-        catch: () =>
-          new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "External worktree storage is unavailable.",
-          }),
-      });
-    }
     const parent = resolveWorktreesDirectory(
       worktreesSetting,
       external?.worktreesRoot ?? config.worktreesDir,
@@ -93,6 +87,16 @@ const make = Effect.gen(function* () {
         code: "invalid_request",
         message:
           "This environment's worktree location is not usable. Fix it in Settings → Storage.",
+      });
+    }
+    if (external?.worktreesRoot && isExternalStoragePath(external.worktreesRoot, parent)) {
+      yield* Effect.tryPromise({
+        try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
+        catch: () =>
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "External worktree storage is unavailable.",
+          }),
       });
     }
     const name = (input.bundle.branch ?? `handoff-${input.handoffId}`).replace(/\//g, "-");

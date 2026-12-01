@@ -8524,6 +8524,28 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               .pipe(Effect.flip);
             assert.include(failure.detail, "External worktree storage is unavailable");
             assert.equal(yield* git(cwd, ["branch", "--list", "external-after-loss"]), "");
+            const explicit = yield* driver
+              .createWorktree(
+                { cwd, path: null, refName: initialBranch, newRefName: "external-explicit" },
+                { worktreesDirectory: worktrees },
+              )
+              .pipe(Effect.flip);
+            assert.include(explicit.detail, "External worktree storage is unavailable");
+            const direct = yield* driver
+              .createWorktree({
+                cwd,
+                path: NodePath.join(worktrees, "direct"),
+                refName: initialBranch,
+                newRefName: "external-direct",
+              })
+              .pipe(Effect.flip);
+            assert.include(direct.detail, "External worktree storage is unavailable");
+            const local = yield* makeTmpDir("local-worktree-exception-");
+            const allowed = yield* driver.createWorktree(
+              { cwd, path: null, refName: initialBranch, newRefName: "local-exception" },
+              { worktreesDirectory: local },
+            );
+            assert.isTrue(allowed.worktree.path.startsWith(local + NodePath.sep));
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {

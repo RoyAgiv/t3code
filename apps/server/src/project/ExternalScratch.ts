@@ -113,3 +113,14 @@ export async function verifyExternalScratch(
       throw new Error("External scratch path is unsafe");
   }
 }
+
+/** Include the root itself and descendants; inputs are absolute normalized paths. */
+export function isExternalStoragePath(root: string, candidate: string): boolean {
+  const relative = NodePath.relative(root, candidate);
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(".." + NodePath.sep) &&
+      !NodePath.isAbsolute(relative))
+  );
+}
