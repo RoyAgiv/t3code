@@ -4449,7 +4449,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         entries.some(
           ({ entry, link }) =>
             link?.watch?.startedAt !== entry.startedAt ||
-            (entry.headShaBefore !== undefined && link.watch.headSha !== entry.headShaBefore),
+            (entry.headShaBefore !== undefined && link?.watch?.headSha !== entry.headShaBefore),
         ) ||
         (wake && inactive) ||
         // One wake cannot drop the news of just some of its pull requests; the sender splits it.
