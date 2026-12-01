@@ -57,6 +57,7 @@ import { gitConfigEnv, serverGitConfigEnv, unsetInheritedRepositoryEnv } from ".
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree, WORKTREE_REMOVE_TIMEOUT_MS } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import { externalScratchConfig, verifyExternalScratch } from "../project/ExternalScratch.ts";
 import {
   parseRemoteNames,
   parseRemoteNamesInGitOrder,
@@ -1095,7 +1096,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const { stateDir, worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
+  const { baseDir, stateDir, worktreesDir, worktreeCheckoutCacheDir } =
+    yield* ServerConfig.ServerConfig;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
@@ -6670,9 +6672,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const repoName = path.basename(path.resolve(input.cwd));
     let worktreePath = input.path;
     if (worktreePath == null) {
+      const external = externalScratchConfig(typeof baseDir === "string" ? baseDir : undefined);
+      const setting = options?.worktreesDirectory ?? "";
+      if (setting === "" && external?.worktreesRoot) {
+        yield* Effect.tryPromise({
+          try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
+          catch: (cause) =>
+            new GitCommandError({
+              operation: "GitVcsDriver.createWorktree",
+              command: "git worktree add",
+              cwd: input.cwd,
+              detail: `External worktree storage is unavailable: ${String(cause)}`,
+            }),
+        });
+      }
       const parentDir = resolveWorktreesDirectory(
-        options?.worktreesDirectory ?? "",
-        worktreesDir,
+        setting,
+        external?.worktreesRoot ?? worktreesDir,
         path,
         yield* HostProcess.HomeDirectory,
       );

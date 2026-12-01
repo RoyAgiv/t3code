@@ -15,6 +15,7 @@ import * as ServerConfig from "../../config.ts";
 import type * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../../worktreesDirectory.ts";
+import { externalScratchConfig, verifyExternalScratch } from "../../project/ExternalScratch.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 
 /**
@@ -68,9 +69,22 @@ const make = Effect.gen(function* () {
       Effect.map((current) => current.worktreesDirectory),
       Effect.orElseSucceed(() => ""),
     );
+    const external = externalScratchConfig(
+      typeof config.baseDir === "string" ? config.baseDir : undefined,
+    );
+    if (worktreesSetting === "" && external?.worktreesRoot) {
+      yield* Effect.tryPromise({
+        try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
+        catch: () =>
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "External worktree storage is unavailable.",
+          }),
+      });
+    }
     const parent = resolveWorktreesDirectory(
       worktreesSetting,
-      config.worktreesDir,
+      external?.worktreesRoot ?? config.worktreesDir,
       path,
       yield* HostProcess.HomeDirectory,
     );

@@ -52,6 +52,7 @@ import {
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import { externalScratchConfig, verifyExternalScratch } from "../project/ExternalScratch.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -826,10 +827,25 @@ const make = Effect.gen(function* () {
     taskPlan: TaskFolderPlan,
     branch: string,
   ) {
+    const setting = (yield* settings.getSettings.pipe(
+      Effect.orElseSucceed(() => ({ worktreesDirectory: "" })),
+    )).worktreesDirectory;
+    const external = externalScratchConfig(
+      typeof config.baseDir === "string" ? config.baseDir : undefined,
+    );
+    if (setting === "" && external?.worktreesRoot) {
+      yield* Effect.tryPromise({
+        try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
+        catch: (cause) =>
+          new TaskFolderError({
+            operation: "create",
+            detail: `External worktree storage is unavailable: ${String(cause)}`,
+          }),
+      });
+    }
     const parent = resolveWorktreesDirectory(
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
-        .worktreesDirectory,
-      config.worktreesDir,
+      setting,
+      external?.worktreesRoot ?? config.worktreesDir,
       path,
       yield* HostProcess.HomeDirectory,
     );
