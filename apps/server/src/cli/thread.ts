@@ -1216,7 +1216,7 @@ const threadCapabilitiesCommand = Command.make("capabilities", {
   Command.withHandler((flags) =>
     withThreadTools(
       flags,
-      Effect.fn(function* (tools) {
+      Effect.fn("cli.thread.capabilities")(function* (tools) {
         const environment = yield* tools.call(
           "t3_environment_read",
           {},
@@ -1254,7 +1254,7 @@ const threadCallCommand = Command.make("call", {
       }
       yield* withThreadTools(
         flags,
-        Effect.fn(function* (tools) {
+        Effect.fn("cli.thread.localCall")(function* (tools) {
           const environment = yield* tools.call(
             "t3_environment_read",
             {},
