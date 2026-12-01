@@ -6,8 +6,9 @@ import * as NodeURL from "node:url";
 import { isEntrypoint } from "./entrypoint.ts";
 
 // Loads the CLI outside the launcher's module graph. Packaged builds embed it as a raw asset.
-async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
-  if (!NodeSea.isSea()) return import("./binMain.ts");
+async function loadCliMain(): Promise<{ runCliCommand(): void | Promise<void> }> {
+  const ownerMcp = process.argv[2] === "mcp";
+  if (!NodeSea.isSea()) return ownerMcp ? import("./binMcp.ts") : import("./binMain.ts");
 
   // Keep the executable's module URL so the CLI finds the web client and native packages beside it.
   const require = NodeModule.createRequire(import.meta.url);
@@ -18,7 +19,7 @@ async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
       if (url !== cliUrl) return next(url, context);
       return {
         format: "module",
-        source: new Uint8Array(NodeSea.getRawAsset("binMain.mjs")),
+        source: new Uint8Array(NodeSea.getRawAsset(ownerMcp ? "binMcp.mjs" : "binMain.mjs")),
         shortCircuit: true,
       };
     },
