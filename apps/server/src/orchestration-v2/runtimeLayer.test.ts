@@ -4910,15 +4910,22 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const sync = (
         id: string,
         next: typeof watch | null,
-        options: { includesRemarks?: boolean; notify?: boolean } = {},
+        options: {
+          includesRemarks?: boolean;
+          notify?: boolean;
+          number?: number;
+          headShaBefore?: string | null;
+        } = {},
       ) =>
         orchestrator.dispatch({
           type: "thread.pull-request-watch.sync",
           commandId: CommandId.make(id),
           threadId,
           ...key,
-          startedAt: watch.startedAt,
+          ...(options.number === undefined ? {} : { number: options.number }),
+          startedAt: next?.startedAt ?? watch.startedAt,
           watch: next,
+          headShaBefore: options.headShaBefore,
           ...(next === null ? { endedWatch: { ...watch, headSha: "new-head" } } : {}),
           ...(options.notify === false
             ? {}
@@ -4944,10 +4951,34 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         dispatchMode: { type: "queue_after_active" },
       });
 
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-coalesce-other-watch"),
+        threadId,
+        ...key,
+        number: 8,
+        watching: true,
+        link: { url: "https://github.com/pingdotgg/t3code/pull/8", source: "agent" },
+      });
+      const other = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.find(
+        (link) => link.number === 8,
+      )?.watch;
+      assert.isDefined(other);
+      yield* sync("pr-watch-coalesce-other", { ...other, headSha: watch.headSha }, { number: 8 });
       // A push can obsolete the old head even when the new checks are still pending.
       const newWatch = { ...watch, headSha: "new-head", checksPending: true };
       yield* sync("pr-watch-coalesce-push", newWatch, { notify: false });
-      yield* sync("pr-watch-coalesce-new", newWatch);
+      const late = yield* sync("pr-watch-coalesce-late", watch, {
+        headShaBefore: watch.headSha,
+      }).pipe(Effect.flip);
+      assert.equal(late._tag, "OrchestratorDispatchError");
+      assert.equal(
+        (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.find(
+          (link) => link.number === 7,
+        )?.watch?.headSha,
+        "new-head",
+      );
+      yield* sync("pr-watch-coalesce-new", newWatch, { headShaBefore: newWatch.headSha });
       yield* sync("pr-watch-coalesce-merge", null);
 
       const { runs, messages } = yield* orchestrator.getThreadRecords(threadId, [
@@ -4958,7 +4989,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.equal(state(wakeRun.userMessageId), "cancelled");
       assert.isTrue(messages.some((message) => message.id === wakeRun.userMessageId));
       assert.equal(state(activeRun.userMessageId), "starting");
-      for (const kind of ["review", "continuation", "new", "merge"]) {
+      assert.isFalse(messages.some((message) => message.id === "pr-watch-coalesce-late"));
+      const summary = (id: string) =>
+        messages.find((message) => message.id === id)?.notification?.summary;
+      assert.equal(summary("pr-watch-coalesce-review"), summary("pr-watch-coalesce-other"));
+      for (const kind of ["review", "continuation", "other", "new", "merge"]) {
         assert.equal(state(`pr-watch-coalesce-${kind}`), "queued");
       }
     }),
