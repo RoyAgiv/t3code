@@ -16,6 +16,7 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
       import { getCompileCacheDir, registerHooks } from 'node:module';
       registerHooks({ resolve(specifier, context, nextResolve) {
         if (specifier === './binMain.ts') console.error('LOADED_CLI_MAIN');
+        if (specifier === './binMcp.ts') console.error('LOADED_MCP_MAIN');
         if (specifier === './binCli.ts') console.error('CACHE=' + (getCompileCacheDir() ?? 'disabled'));
         return nextResolve(specifier, context);
       } });
@@ -61,6 +62,11 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
     expect(normal.stderr.replaceAll("\\", "/")).toContain(
       `CACHE=${root}/cache/t3code/compile-cache`.replaceAll("\\", "/"),
     );
+    const mcpHelp = yield* run({}, ["mcp", "--help"]);
+    expect(mcpHelp.exitCode).toBe(0);
+    expect(mcpHelp.stdout).toContain("MCP stdio without OAuth");
+    expect(mcpHelp.stderr).toContain("LOADED_MCP_MAIN");
+    expect(mcpHelp.stderr).not.toMatch(/LOADED_CLI_MAIN|CACHE=/);
     const launcher = yield* run({ T3CODE_HOME: "" }, ["__service-launcher"]);
     expect(launcher.exitCode).toBe(1);
     expect(launcher.stderr).toContain("[service-launcher] T3CODE_HOME is required");
