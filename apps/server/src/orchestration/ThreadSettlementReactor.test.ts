@@ -1404,6 +1404,8 @@ describe("storage cleanup", () => {
     "dirty",
     "ignored",
     "ignored-directory",
+    "ignored-node-modules",
+    "late-node-modules",
     "shared",
     "project-root",
     "nested-project",
@@ -1746,9 +1748,12 @@ describe("storage cleanup", () => {
                       stdout:
                         protection === "ignored" || protection === "deleted-ignored"
                           ? ".env\0"
-                          : protection === "ignored-directory"
-                            ? ".cache/\0"
-                            : "",
+                          : protection === "ignored-node-modules" ||
+                              (protection === "late-node-modules" && headReads > 1)
+                            ? "node_modules/\0"
+                            : protection === "ignored-directory"
+                              ? ".cache/\0"
+                              : "",
                       stderr: "",
                       stdoutTruncated: false,
                       stderrTruncated: false,
@@ -1855,6 +1860,7 @@ describe("storage cleanup", () => {
             protection === "unchanged" ||
             protection === "unchanged-two-worktrees";
           assert.strictEqual(yield* fs.exists(worktreePath), !removed);
+          if (protection === "late-node-modules") assert.strictEqual(headReads, 2);
           assert.deepStrictEqual(
             removals,
             protection === "unchanged-two-worktrees"
