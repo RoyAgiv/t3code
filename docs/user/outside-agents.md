@@ -169,3 +169,18 @@ result that always includes the thread id.
 Approved agents appear under **Settings → Sharing & access** like other clients.
 Revoke one there to cut off its access immediately. A sign-in lasts 30 days;
 after that the agent asks you to approve it again.
+
+### Owner-local MCP stdio
+
+On the server machine, `t3 mcp` exposes the running environment's native MCP
+catalog over stdin/stdout without OAuth. It uses the same owner-local session
+as `t3 thread`, keeps the credential inside the process, and revokes it when
+the stdio connection ends. `--base-dir` selects a local T3 data directory;
+there is no caller-supplied remote URL or bearer token.
+
+Reuse the connection for multiple tool calls. This avoids repeated CLI startup,
+retains native schemas and keeps request identity stable within the session.
+Provider permissions and linked-environment grants still apply. In-turn-only
+tools still require an active T3 agent turn. After a disconnect, observe any
+uncertain mutation before considering another dispatch; request keys are scoped
+to the session, so a new stdio process cannot establish cross-session replay.
