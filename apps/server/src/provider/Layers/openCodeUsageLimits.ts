@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 
 import type { ServerProviderUsageWindow } from "@t3tools/contracts";
@@ -37,6 +38,7 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
   const unsupported = makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
   if (!input.enabled || input.serverUrl.trim()) return unsupported;
 
+  let accountId: string | undefined;
   return yield* Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -58,6 +60,7 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
     // OpenCode overlays stored API credentials after environment credentials.
     const apiKey = (Option.isSome(apiAuth) ? apiAuth.value.key : env.OPENCODE_API_KEY)?.trim();
     if (!apiKey) return unsupported;
+    accountId = `opencode-go:${NodeCrypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 24)}`;
 
     const client = yield* HttpClient.HttpClient;
     const response = yield* client.execute(
@@ -66,7 +69,8 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
       ),
     );
     // A valid Zen key can exist without a Go subscription.
-    if (response.status === 403) return unsupported;
+    if (response.status === 403)
+      return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported", accountId });
     const body = yield* HttpClientResponse.filterStatusOk(response).pipe(
       Effect.flatMap(HttpClientResponse.schemaBodyJson(UsageResponse)),
     );
@@ -95,7 +99,7 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
         resetsAt: DateTime.formatIso(body.usage.monthly.resetsAt),
       },
     ];
-    return makeUsageLimits({ checkedAt, windows });
+    return makeUsageLimits({ checkedAt, windows, accountId });
   }).pipe(
     Effect.timeout("5 seconds"),
     Effect.orElseSucceed(() =>
@@ -103,6 +107,7 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
         checkedAt,
         reason: "probeFailed",
         message: "OpenCode Go could not read usage.",
+        accountId,
       }),
     ),
   );
