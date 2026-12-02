@@ -57,6 +57,16 @@ export const ServerProviderUsageLimits = Schema.Struct({
       message: Schema.optional(TrimmedNonEmptyString),
     }),
   ),
+  /**
+   * Stable, non-sensitive account identity for deduplicating the same
+   * subscription across environments or provider instances. Must never contain
+   * credentials or raw secrets.
+   */
+  accountId: Schema.optional(TrimmedNonEmptyString),
+  /** Human-readable account label, when the provider can supply one safely. */
+  accountLabel: Schema.optional(TrimmedNonEmptyString),
+  /** Provider-reported plan name, when available. */
+  plan: Schema.optional(TrimmedNonEmptyString),
 });
 export type ServerProviderUsageLimits = typeof ServerProviderUsageLimits.Type;
 

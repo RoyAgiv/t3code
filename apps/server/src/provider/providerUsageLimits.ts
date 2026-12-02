@@ -25,18 +25,36 @@ function sortWindows(
   );
 }
 
-export function makeUsageLimits(input: {
-  readonly checkedAt: string;
-  readonly windows: Iterable<ServerProviderUsageWindow>;
-}): ServerProviderUsageLimits {
-  return { checkedAt: input.checkedAt, windows: sortWindows(input.windows) };
+type UsageLimitsIdentity = Pick<ServerProviderUsageLimits, "accountId" | "accountLabel" | "plan">;
+
+function identityFields(input: UsageLimitsIdentity): UsageLimitsIdentity {
+  return {
+    ...(input.accountId ? { accountId: input.accountId } : {}),
+    ...(input.accountLabel ? { accountLabel: input.accountLabel } : {}),
+    ...(input.plan ? { plan: input.plan } : {}),
+  };
 }
 
-export function makeUnavailableUsageLimits(input: {
-  readonly checkedAt: string;
-  readonly reason: "unsupported" | "probeFailed";
-  readonly message?: string;
-}): ServerProviderUsageLimits {
+export function makeUsageLimits(
+  input: {
+    readonly checkedAt: string;
+    readonly windows: Iterable<ServerProviderUsageWindow>;
+  } & UsageLimitsIdentity,
+): ServerProviderUsageLimits {
+  return {
+    checkedAt: input.checkedAt,
+    windows: sortWindows(input.windows),
+    ...identityFields(input),
+  };
+}
+
+export function makeUnavailableUsageLimits(
+  input: {
+    readonly checkedAt: string;
+    readonly reason: "unsupported" | "probeFailed";
+    readonly message?: string;
+  } & UsageLimitsIdentity,
+): ServerProviderUsageLimits {
   return {
     checkedAt: input.checkedAt,
     windows: [],
@@ -44,6 +62,7 @@ export function makeUnavailableUsageLimits(input: {
       reason: input.reason,
       ...(input.message ? { message: input.message } : {}),
     },
+    ...identityFields(input),
   };
 }
 
@@ -92,7 +111,13 @@ export function applyUsageLimitsUpdate(input: {
     return previous;
   }
   return {
-    ...makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() }),
+    ...makeUsageLimits({
+      checkedAt: input.checkedAt,
+      windows: merged.values(),
+      accountId: previous?.accountId,
+      accountLabel: previous?.accountLabel,
+      plan: previous?.plan,
+    }),
     ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
   };
 }

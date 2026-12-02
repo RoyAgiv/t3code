@@ -66,6 +66,8 @@ function accountKey(driver: ServerProvider["driver"], email: string | undefined)
 export interface LimitAccount {
   readonly key: string;
   readonly driver: ServerProvider["driver"];
+  /** Stable, non-sensitive account identity when verified by provider or hub. */
+  readonly accountId: string | undefined;
   /** The instance's configured name, which is not sensitive; null for hub accounts. */
   readonly displayName: string | null;
   readonly email: string | undefined;
@@ -137,7 +139,9 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     const creditSource = creditSources.get(key);
     accounts.set(key, {
       ...previous,
+      accountId: previous.accountId ?? next.accountId,
       displayName: previous.displayName ?? next.displayName,
+      email: previous.email ?? next.email,
       plan: previous.plan ?? next.plan,
       accentColor: previous.accentColor ?? next.accentColor,
       environments,
@@ -158,22 +162,26 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       if (!provider.usageLimits || limitsNotice(provider.usageLimits) !== null) continue;
-      merge(
+      const verifiedAccountId = provider.usageLimits.accountId?.trim() || undefined;
+      const key =
         accountKey(provider.driver, provider.auth.email) ??
-          `${environmentId}:${provider.instanceId}`,
-        {
-          key: `${environmentId}:${provider.instanceId}`,
-          driver: provider.driver,
-          displayName: provider.displayName?.trim() || null,
-          email: provider.auth.email,
-          plan: provider.auth.label,
-          accentColor: provider.accentColor,
-          environments: [{ environmentId, label }],
-          sourceLabel: null,
-          redeem: { environmentId, input: { instanceId: provider.instanceId } },
-          limits: provider.usageLimits,
-        },
-      );
+        (verifiedAccountId
+          ? `${provider.driver}:account:${verifiedAccountId}`
+          : `${environmentId}:${provider.instanceId}`);
+      merge(key, {
+        key,
+        accountId: verifiedAccountId,
+        driver: provider.driver,
+        displayName:
+          provider.usageLimits.accountLabel?.trim() || provider.displayName?.trim() || null,
+        email: provider.auth.email,
+        plan: provider.usageLimits.plan ?? provider.auth.label,
+        accentColor: provider.accentColor,
+        environments: [{ environmentId, label }],
+        sourceLabel: null,
+        redeem: { environmentId, input: { instanceId: provider.instanceId } },
+        limits: provider.usageLimits,
+      });
     }
   }
   // Every hub account, including those a native instance also knows: the hub
@@ -187,27 +195,35 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         : source.label;
       for (const account of source.accounts) {
         if (limitsNotice(account.usageLimits) !== null) continue;
-        merge(accountKey(account.driver, account.email) ?? `${source.id}:${account.id}`, {
-          key: `${source.id}:${account.id}`,
-          driver: account.driver,
-          displayName: account.email ? null : account.id.replace(/\.json$/i, ""),
-          email: account.email,
-          plan: account.plan,
-          accentColor: undefined,
-          environments: [],
-          sourceLabel,
-          redeem: account.usageLimits.resetCredits?.nextCreditId
-            ? {
-                environmentId,
-                input: {
-                  sourceId: source.id,
-                  accountId: account.id,
-                  creditId: account.usageLimits.resetCredits.nextCreditId,
-                },
-              }
-            : null,
-          limits: account.usageLimits,
-        });
+        const verifiedAccountId = account.usageLimits.accountId?.trim() || account.id;
+        merge(
+          accountKey(account.driver, account.email) ??
+            `${account.driver}:account:${verifiedAccountId}`,
+          {
+            key: `${account.driver}:account:${verifiedAccountId}`,
+            accountId: verifiedAccountId,
+            driver: account.driver,
+            displayName:
+              account.usageLimits.accountLabel?.trim() ||
+              (account.email ? null : account.id.replace(/\.json$/i, "")),
+            email: account.email,
+            plan: account.usageLimits.plan ?? account.plan,
+            accentColor: undefined,
+            environments: [],
+            sourceLabel,
+            redeem: account.usageLimits.resetCredits?.nextCreditId
+              ? {
+                  environmentId,
+                  input: {
+                    sourceId: source.id,
+                    accountId: account.id,
+                    creditId: account.usageLimits.resetCredits.nextCreditId,
+                  },
+                }
+              : null,
+            limits: account.usageLimits,
+          },
+        );
       }
     }
   }
@@ -224,6 +240,7 @@ export function collectLimitNotices(presentations: LimitPresentations): readonly
   const label = (environmentLabel: string, subject: string) =>
     presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
   const notices: string[] = [];
+  const unverified = new Set<string>();
   for (const presentation of presentations.values()) {
     const environmentLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
@@ -233,6 +250,14 @@ export function collectLimitNotices(presentations: LimitPresentations): readonly
       const notice = provider.usageLimits ? limitsNotice(provider.usageLimits) : null;
       const name = provider.displayName?.trim() || String(provider.driver);
       if (notice) notices.push(`${label(environmentLabel, name)}: ${notice}`);
+      if (
+        provider.usageLimits &&
+        !limitsNotice(provider.usageLimits) &&
+        !provider.auth.email &&
+        !provider.usageLimits.accountId
+      ) {
+        unverified.add(`${String(provider.driver)}:${name}`);
+      }
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       if (source.error) {
@@ -241,6 +266,11 @@ export function collectLimitNotices(presentations: LimitPresentations): readonly
         notices.push(`${label(environmentLabel, source.label)}: No accounts reported.`);
       }
     }
+  }
+  if (unverified.size > 0) {
+    notices.push(
+      "Some provider accounts could not be verified. Unverified observations are shown per environment and are not counted as independent subscriptions.",
+    );
   }
   return notices;
 }

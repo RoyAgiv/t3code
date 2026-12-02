@@ -188,7 +188,7 @@ describe("pools", () => {
     const accounts = collectLimitAccounts(input);
     expect(accounts).toHaveLength(1);
     expect(accounts[0]).toMatchObject({
-      key: "env-a:claude",
+      key: "claudeAgent:same@example.com",
       sourceLabel: null,
       // Desktop's read is fresher, so its credits and its redeem are the ones on show.
       redeem: { environmentId: "env-b", input: { instanceId: "claude" } },
@@ -461,8 +461,141 @@ describe("pools", () => {
       ],
     ]);
     const accounts = collectLimitAccounts(input);
-    expect(accounts.map((account) => account.key)).toEqual(["hub:claude-team-seat.json"]);
+    expect(accounts.map((account) => account.key)).toEqual([
+      "claudeAgent:account:claude-team-seat.json",
+    ]);
     expect(accounts[0]?.displayName).toBe("claude-team-seat");
+  });
+
+  it("dedupes the same OpenCode account across environments and provider instances", () => {
+    const opencode = ProviderDriverKind.make("opencode");
+    const accountA = "opencode-go:account-a";
+    const accountB = "opencode-go:account-b";
+    const monthly = {
+      id: "go_monthly",
+      kind: "monthly" as const,
+      label: "Monthly",
+      usedPercent: 0,
+      resetsAt: "2026-10-01T00:00:00.000Z",
+    };
+    const windowsA = [
+      { ...window, id: "go_session", kind: "session" as const, label: "Session", usedPercent: 0 },
+      { ...weekly, id: "go_weekly", label: "Weekly", usedPercent: 100 },
+      { ...monthly, usedPercent: 50 },
+    ];
+    const windowsB = [
+      { ...window, id: "go_session", kind: "session" as const, label: "Session", usedPercent: 0 },
+      { ...weekly, id: "go_weekly", label: "Weekly", usedPercent: 8 },
+      { ...monthly, usedPercent: 100 },
+    ];
+    const env = (id: string, label: string) =>
+      [
+        EnvironmentId.make(id),
+        {
+          entry: { target: { label } },
+          serverConfig: {
+            providers: [
+              provider({
+                instanceId: ProviderInstanceId.make("opencode"),
+                driver: opencode,
+                displayName: "OpenCode",
+                auth: { status: "authenticated" },
+                usageLimits: { checkedAt, accountId: accountA, windows: windowsA },
+              }),
+              provider({
+                instanceId: ProviderInstanceId.make("opencode_2"),
+                driver: opencode,
+                displayName: "OpenCode 2",
+                auth: { status: "authenticated" },
+                usageLimits: { checkedAt, accountId: accountB, windows: windowsB },
+              }),
+            ],
+          },
+        },
+      ] as const;
+    const accounts = collectLimitAccounts(
+      new Map([env("env-1", "M1"), env("env-2", "M2"), env("env-3", "M3"), env("env-4", "M4")]),
+    );
+    expect(accounts).toHaveLength(2);
+    expect(accounts.map((a) => a.accountId).sort()).toEqual([accountA, accountB]);
+    expect(accounts.map((a) => a.environments.length).sort()).toEqual([4, 4]);
+    const weeklyA = accounts
+      .find((a) => a.accountId === accountA)
+      ?.limits.windows.find((w) => w.id === "go_weekly");
+    expect(weeklyA?.usedPercent).toBe(100);
+  });
+
+  it("keeps distinct accounts separate even when limits and reset times are identical", () => {
+    const opencode = ProviderDriverKind.make("opencode");
+    const sameWindows = [
+      { ...window, id: "go_session", kind: "session" as const, label: "Session", usedPercent: 10 },
+      { ...weekly, id: "go_weekly", label: "Weekly", usedPercent: 20 },
+    ];
+    const accounts = collectLimitAccounts(
+      new Map([
+        [
+          EnvironmentId.make("env-1"),
+          {
+            entry: { target: { label: "M1" } },
+            serverConfig: {
+              providers: [
+                provider({
+                  instanceId: ProviderInstanceId.make("opencode"),
+                  driver: opencode,
+                  auth: { status: "authenticated" },
+                  usageLimits: { checkedAt, accountId: "opencode-go:a", windows: sameWindows },
+                }),
+                provider({
+                  instanceId: ProviderInstanceId.make("opencode_2"),
+                  driver: opencode,
+                  auth: { status: "authenticated" },
+                  usageLimits: { checkedAt, accountId: "opencode-go:b", windows: sameWindows },
+                }),
+              ],
+            },
+          },
+        ],
+      ]),
+    );
+    expect(accounts).toHaveLength(2);
+    expect(new Set(accounts.map((a) => a.accountId))).toEqual(
+      new Set(["opencode-go:a", "opencode-go:b"]),
+    );
+  });
+
+  it("uses the freshest observation when the same verified account reports from multiple environments", () => {
+    const opencode = ProviderDriverKind.make("opencode");
+    const mk = (envId: string, label: string, checked: string, usedPercent: number) =>
+      [
+        EnvironmentId.make(envId),
+        {
+          entry: { target: { label } },
+          serverConfig: {
+            providers: [
+              provider({
+                instanceId: ProviderInstanceId.make("opencode"),
+                driver: opencode,
+                auth: { status: "authenticated" },
+                usageLimits: {
+                  checkedAt: checked,
+                  accountId: "opencode-go:same",
+                  windows: [{ ...weekly, id: "go_weekly", label: "Weekly", usedPercent }],
+                },
+              }),
+            ],
+          },
+        },
+      ] as const;
+    const accounts = collectLimitAccounts(
+      new Map([
+        mk("env-1", "M1", "2026-09-03T10:00:00.000Z", 90),
+        mk("env-2", "M2", "2026-09-03T11:30:00.000Z", 20),
+        mk("env-3", "M3", "2026-09-03T11:00:00.000Z", 50),
+      ]),
+    );
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0]?.limits.windows[0]?.usedPercent).toBe(20);
+    expect(accounts[0]?.environments).toHaveLength(3);
   });
 
   it("pools windows by id across accounts and orders resets by when they land", () => {
@@ -526,7 +659,7 @@ describe("pools", () => {
     // A member with no reset has no clock, so it does not vote on pace.
     const untimed = collectLimitPools(
       collectLimitAccounts(input).map((account) =>
-        account.key === "hub:b"
+        account.key === "claudeAgent:account:b"
           ? {
               ...account,
               limits: {
@@ -550,8 +683,8 @@ describe("pools", () => {
     expect(
       session?.resets.map((reset) => [reset.member.account.key, reset.restoresPercent]),
     ).toEqual([
-      ["hub:a", 40],
-      ["hub:b", 20],
+      ["claudeAgent:account:a", 40],
+      ["claudeAgent:account:b", 20],
     ]);
     expect(week).toMatchObject({ id: "seven_day", remainingPercent: 80, members: [{}] });
     // Codex reports `primary` for both its five-hour and (on Go) monthly window.
@@ -591,8 +724,14 @@ describe("pools", () => {
       ["monthly", 1],
     ]);
     // Session resets determine the account order for every row.
-    expect(session?.members.map((member) => member.account.key)).toEqual(["hub:a", "hub:b"]);
-    expect(pools[0]?.accounts.map((account) => account.key)).toEqual(["hub:a", "hub:b"]);
+    expect(session?.members.map((member) => member.account.key)).toEqual([
+      "claudeAgent:account:a",
+      "claudeAgent:account:b",
+    ]);
+    expect(pools[0]?.accounts.map((account) => account.key)).toEqual([
+      "claudeAgent:account:a",
+      "claudeAgent:account:b",
+    ]);
   });
 });
 
@@ -606,6 +745,7 @@ describe("pooled account columns", () => {
   } as const;
   const account = (key: string, windows: LimitAccount["limits"]["windows"]): LimitAccount => ({
     key,
+    accountId: undefined,
     driver: ProviderDriverKind.make("claudeAgent"),
     displayName: key,
     email: undefined,
