@@ -913,10 +913,9 @@ const shellLauncherTargets = Effect.fn("cloud.pinned_runtime.shell_launcher_targ
  * has no symlink launcher, and its `t3.cmd` shim runs the absolute path, so command lines do there.
  */
 const runningExecutables = Effect.fn("cloud.pinned_runtime.running_executables")(function* () {
-  const fs = yield* FileSystem.FileSystem;
-  const runner = yield* ProcessRunner.ProcessRunner;
   const platform = yield* HostProcess.Platform;
   if (platform === "linux") {
+    const fs = yield* FileSystem.FileSystem;
     const pids = yield* fs.readDirectory("/proc").pipe(Effect.option);
     if (Option.isNone(pids)) return Option.none<string>();
     const executables: Array<string> = [];
@@ -929,19 +928,17 @@ const runningExecutables = Effect.fn("cloud.pinned_runtime.running_executables")
     }
     return executables.length === 0 ? Option.none<string>() : Option.some(executables.join("\n"));
   }
+  if (platform !== "win32") return Option.none<string>();
+  const runner = yield* ProcessRunner.ProcessRunner;
   const result = yield* runner
     .run({
-      ...(platform === "win32"
-        ? {
-            command: windowsPowerShellPath(yield* HostProcess.Environment),
-            args: [
-              "-NoProfile",
-              "-NonInteractive",
-              "-Command",
-              "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine",
-            ],
-          }
-        : { command: "lsof", args: ["-nP", "-w", "-d", "txt", "-F", "n"] }),
+      command: windowsPowerShellPath(yield* HostProcess.Environment),
+      args: [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine",
+      ],
       timeout: Duration.seconds(10),
       maxOutputBytes: 16 * 1024 * 1024,
     })
@@ -1023,10 +1020,16 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
       keep.add(state.update.targetVersion);
     }
   }
+  const platform = yield* HostProcess.Platform;
+  if (platform === "darwin") {
+    // lsof can block in the kernel beyond the process timeout. Keep completed runtimes and
+    // still record launchers for future updates.
+    yield* shellLauncherTargets(input.baseDir);
+    return pruned;
+  }
   const executables = yield* runningExecutables();
   // Without a process list, a runtime in use would look unused.
   if (Option.isNone(executables)) return pruned;
-  const platform = yield* HostProcess.Platform;
   // Windows paths are case-insensitive, and shims and process lists need not agree on case.
   const foldCase = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
   const references = [
@@ -1066,8 +1069,8 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
 
 /**
  * Keep runtimes named by callers, service state, running processes, launchers, or references,
- * and anything published within an hour. Only prune completed runtimes and staging directories
- * untouched for an hour; leave symlinks and unexpected entries untouched.
+ * and anything published within an hour. Prune completed runtimes only with a process list, and
+ * staging directories untouched for an hour. Leave symlinks and unexpected entries untouched.
  */
 export const prunePinnedRuntimes = Effect.fn("cloud.pinned_runtime.prune")(function* (input: {
   readonly baseDir: string;

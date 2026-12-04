@@ -17,6 +17,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { withLinuxProcessList } from "../testUtils/linuxProcessList.ts";
 import {
   findPosixLauncher,
   isVersionExecutable,
@@ -727,7 +728,7 @@ it("isVersionExecutable accepts only <version>/t3, never another drive or progra
 });
 
 it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
-  const lsofRunner = (stdout: string) =>
+  const windowsProcessList = (stdout: string) =>
     ProcessRunner.ProcessRunner.of({
       run: () =>
         Effect.succeed({
@@ -815,11 +816,9 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         keep: ["2.0.0"],
         references: [`ExecStart=${path.join(versionsDir, "1.3.5", "t3")} __service-launcher`],
       }).pipe(
-        Effect.provideService(
-          ProcessRunner.ProcessRunner,
-          lsofRunner(`p42\nftxt\nn${path.join(versionsDir, "1.3.0", "t3")}\n`),
-        ),
-        Effect.provideService(HostProcess.Platform, "darwin"),
+        withLinuxProcessList(path.join(versionsDir, "1.3.0", "t3")),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provide(ProcessRunner.layer),
         Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: binDir }),
       );
 
@@ -864,28 +863,52 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       );
 
       const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["1.1.0"] }).pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner("p1\nftxt\nn/bin/sh\n")),
-        Effect.provideService(HostProcess.Platform, "darwin"),
+        withLinuxProcessList("/bin/sh"),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provide(ProcessRunner.layer),
         Effect.provideService(HostProcess.Environment, {}),
       );
       assert.deepEqual(removed, ["1.0.0"]);
     }),
   );
 
-  it.effect("removes a staging directory an interrupted install abandoned long ago", () =>
+  it.effect("retains completed macOS runtimes without starting a process scan", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const { baseDir, versionsDir, install } = yield* setup(["1.0.0"]);
-      yield* install(".staging-abc", "never");
-      yield* fs.utimes(path.join(versionsDir, ".staging-abc"), 0, 0);
+      const { baseDir, versionsDir, install } = yield* setup(["1.0.0", "1.1.0"]);
+      yield* install(".staging-old", "never");
+      yield* fs.utimes(path.join(versionsDir, ".staging-old"), 0, 0);
+      yield* install(".staging-new", "never");
+      yield* install(".pruned-0.9.0");
 
-      yield* prunePinnedRuntimes({ baseDir, keep: ["1.0.0"] }).pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner("p1\nftxt\nn/bin/sh\n")),
+      const binDir = path.join(baseDir, "bin");
+      const launcher = path.join(binDir, "t3");
+      yield* fs.makeDirectory(binDir);
+      yield* fs.symlink(path.join(versionsDir, "1.1.0", "t3"), launcher);
+
+      const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["1.1.0"] }).pipe(
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: () => Effect.die("macOS pruning must not start a process scan"),
+          }),
+        ),
         Effect.provideService(HostProcess.Platform, "darwin"),
-        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provideService(HostProcess.Environment, { PATH: binDir }),
+        Effect.provideService(HostProcess.HomeDirectory, baseDir),
       );
-      assert.deepEqual(yield* fs.readDirectory(versionsDir), ["1.0.0"]);
+
+      assert.deepEqual(removed, ["0.9.0"]);
+      assert.deepEqual((yield* fs.readDirectory(versionsDir)).toSorted(), [
+        ".staging-new",
+        "1.0.0",
+        "1.1.0",
+      ]);
+      assert.equal(
+        yield* fs.readFileString(path.join(baseDir, "runtime", "launchers")),
+        `\n${launcher}\n`,
+      );
     }),
   );
 
@@ -924,16 +947,15 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         : baseDir;
       if (linkedHome) yield* fs.symlink(baseDir, home);
 
-      // The launch agent puts the running runtime's own directory on PATH.
+      const pathDir = linkedHome ? yield* fs.realPath(ownDir) : ownDir;
+      // The service puts the running runtime's own directory on PATH.
       const removed = yield* prunePinnedRuntimes({ baseDir: home, keep: ["2.0.0"] }).pipe(
-        Effect.provideService(
-          ProcessRunner.ProcessRunner,
-          lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
-        ),
-        Effect.provideService(HostProcess.Platform, "darwin"),
+        withLinuxProcessList("/bin/sh"),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provide(ProcessRunner.layer),
         Effect.provideService(HostProcess.Environment, {
           T3CODE_INSTALL_BIN_DIR: binDir,
-          PATH: onPath ? `${ownDir}:/usr/bin:/bin` : "/usr/bin:/bin",
+          PATH: onPath ? `${pathDir}:/usr/bin:/bin` : "/usr/bin:/bin",
         }),
       );
       assert.deepEqual(removed, ["1.0.0"]);
@@ -969,11 +991,9 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       }
 
       const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["2.0.0"] }).pipe(
-        Effect.provideService(
-          ProcessRunner.ProcessRunner,
-          lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
-        ),
-        Effect.provideService(HostProcess.Platform, "darwin"),
+        withLinuxProcessList("/bin/sh"),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provide(ProcessRunner.layer),
         Effect.provideService(HostProcess.Environment, { PATH: pathDirs }),
       );
       assert.deepEqual(removed, ["1.1.0"]);
@@ -997,8 +1017,9 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       yield* fs.writeFileString(launchersFile, recorded);
       const prune = (environment: Record<string, string>) =>
         prunePinnedRuntimes({ baseDir, keep: [] }).pipe(
-          Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner("p1\nftxt\nn/bin/sh\n")),
-          Effect.provideService(HostProcess.Platform, "darwin"),
+          withLinuxProcessList("/bin/sh"),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provide(ProcessRunner.layer),
           Effect.provideService(HostProcess.Environment, environment),
           Effect.provideService(HostProcess.HomeDirectory, baseDir),
         );
@@ -1041,7 +1062,7 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["2.0.0"] }).pipe(
         Effect.provideService(
           ProcessRunner.ProcessRunner,
-          lsofRunner("C:\\Windows\\explorer.exe\n"),
+          windowsProcessList("C:\\Windows\\explorer.exe\n"),
         ),
         Effect.provideService(HostProcess.Platform, "win32"),
         Effect.provideService(HostProcess.Environment, {}),
@@ -1051,14 +1072,14 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
   );
 
   it.effect.each([
-    { name: "the process list is unavailable", state: undefined, lsof: "" },
-    { name: "the service state is unparseable", state: "{", lsof: "p1\nftxt\nn/sbin/launchd\n" },
+    { name: "the process list is unavailable", state: undefined, executable: undefined },
+    { name: "the service state is unparseable", state: "{", executable: "/bin/sh" },
     {
       name: "the service state cannot be read",
       state: null,
-      lsof: "p1\nftxt\nn/sbin/launchd\n",
+      executable: "/bin/sh",
     },
-  ])("keeps everything when $name", ({ state, lsof }) =>
+  ])("keeps everything when $name", ({ state, executable }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1068,8 +1089,9 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       else if (state !== undefined) yield* fs.writeFileString(statePath, state);
 
       const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["2.0.0"] }).pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner(lsof)),
-        Effect.provideService(HostProcess.Platform, "darwin"),
+        withLinuxProcessList(executable),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provide(ProcessRunner.layer),
         Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: baseDir }),
       );
       assert.deepEqual(removed, []);

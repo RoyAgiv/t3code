@@ -28,6 +28,7 @@ import {
 } from "../cloud/pinnedRuntime.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { withLinuxProcessList } from "../testUtils/linuxProcessList.ts";
 import {
   repointLauncher,
   resolveMirrorVersion,
@@ -440,8 +441,8 @@ it.layer(NodeServices.layer)("t3 update launcher", (it) => {
       );
       // A later server start prunes with no idea how this machine launches t3.
       const removed = yield* prunePinnedRuntimes({ baseDir: root, keep: [] }).pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, unrelatedLsof),
-        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provide(ProcessRunner.layer),
+        withLinuxProcessList("/usr/bin/true"),
         Effect.provideService(HostProcess.Environment, { PATH: "" }),
         Effect.provideService(HostProcess.HomeDirectory, root),
       );

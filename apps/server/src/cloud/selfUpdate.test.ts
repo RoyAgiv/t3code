@@ -19,6 +19,7 @@ import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { withLinuxProcessList } from "../testUtils/linuxProcessList.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
@@ -434,12 +435,12 @@ it.layer(NodeServices.layer)("server self update", (it) => {
 
 it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
   const staleVersion = "0.0.1";
-  const otherProcesses = ProcessRunner.ProcessRunner.of({
+  const unavailableSystemd = ProcessRunner.ProcessRunner.of({
     run: () =>
       Effect.succeed({
-        stdout: "p42\nftxt\nn/bin/sh\n",
+        stdout: "",
         stderr: "",
-        code: ChildProcessSpawner.ExitCode(0),
+        code: ChildProcessSpawner.ExitCode(1),
         timedOut: false,
         stdoutTruncated: false,
         stderrTruncated: false,
@@ -452,8 +453,8 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     readonly executable: "own runtime" | "elsewhere";
     readonly managed?: boolean;
     readonly symlinkedHome?: boolean;
-    readonly servicePlistStarts?: string;
-    readonly servicePlistThroughLink?: boolean;
+    readonly serviceUnitStarts?: string;
+    readonly serviceUnitThroughLink?: boolean;
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -472,17 +473,15 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     }
     if (input.symlinkedHome) yield* fs.symlink(realHome, baseDir);
     const userHome = path.join(tempDir, "user");
-    if (input.servicePlistStarts !== undefined) {
-      const agentsDir = path.join(userHome, "Library", "LaunchAgents");
-      yield* fs.makeDirectory(agentsDir, { recursive: true });
-      const programHome = input.servicePlistThroughLink
-        ? path.join(tempDir, "alias-home")
-        : baseDir;
-      if (input.servicePlistThroughLink) yield* fs.symlink(realHome, programHome);
-      const program = path.join(programHome, "runtime", "versions", input.servicePlistStarts, "t3");
+    if (input.serviceUnitStarts !== undefined) {
+      const unitDir = path.join(userHome, ".config", "systemd", "user");
+      yield* fs.makeDirectory(unitDir, { recursive: true });
+      const programHome = input.serviceUnitThroughLink ? path.join(tempDir, "alias-home") : baseDir;
+      if (input.serviceUnitThroughLink) yield* fs.symlink(realHome, programHome);
+      const program = path.join(programHome, "runtime", "versions", input.serviceUnitStarts, "t3");
       yield* fs.writeFileString(
-        path.join(agentsDir, "com.t3tools.t3code.service.plist"),
-        `<plist><dict>\n<key>ProgramArguments</key>\n<array>\n<string>${program}</string>\n<string>__service-launcher</string>\n</array>\n</dict></plist>\n`,
+        path.join(unitDir, "t3code.service"),
+        `[Service]\nExecStart="${program}" __service-launcher\n`,
       );
     }
     // Like `process.execPath`, the running runtime is reported by its real path.
@@ -495,10 +494,11 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
       managed: input.managed ?? false,
     }).pipe(
       Effect.provideService(HostProcess.ExecutablePath, executablePath),
-      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Platform, "linux"),
+      withLinuxProcessList("/bin/sh"),
       Effect.provideService(HostProcess.Environment, {}),
       Effect.provideService(HostProcess.HomeDirectory, userHome),
-      Effect.provideService(ProcessRunner.ProcessRunner, otherProcesses),
+      Effect.provideService(ProcessRunner.ProcessRunner, unavailableSystemd),
     );
     return { removed, remaining: (yield* fs.readDirectory(versionsDir)).toSorted() };
   });
@@ -526,16 +526,16 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     }),
   );
 
-  // In-place updates move the active version but leave the launch agent on the launcher's runtime.
+  // In-place updates move the active version but leave the service unit on the launcher's runtime.
   it.effect.each([
     { name: "", throughLink: false },
     { name: " through a symlinked T3 home", throughLink: true },
-  ])("keeps the runtime a stopped service's launch agent starts$name", ({ throughLink }) =>
+  ])("keeps the runtime a stopped service's unit starts$name", ({ throughLink }) =>
     Effect.gen(function* () {
       const { removed, remaining } = yield* pruneOnStart({
         executable: "own runtime",
-        servicePlistStarts: staleVersion,
-        servicePlistThroughLink: throughLink,
+        serviceUnitStarts: staleVersion,
+        serviceUnitThroughLink: throughLink,
       });
       expect(removed).toEqual([]);
       expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
