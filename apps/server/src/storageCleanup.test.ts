@@ -2093,6 +2093,35 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
+  it.effect("keeps scratch node_modules under the local-files policy", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture();
+        const scratchRoot = `${fixture.config.baseDir}/scratch`;
+        const folder = `${scratchRoot}/quiet-otter`;
+        yield* fixture.fs.makeDirectory(`${folder}/node_modules`, { recursive: true });
+        yield* fixture.fs.writeFileString(`${folder}/node_modules/evidence`, "unique\n");
+        fixture.setProjectRoots([scratchRoot]);
+        fixture.setStoredWorktreePaths([]);
+        fixture.setPolicy("any-local-files");
+        fixture.setThreads([
+          shell({ worktreePath: folder, settledAt: at(-20 * DAY_MS), status: "completed" }),
+        ]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries).toEqual([
+          expect.objectContaining({
+            path: folder,
+            outcome: "kept",
+            reason: "Has local files (node_modules)",
+          }),
+        ]);
+        expect(yield* fixture.fs.readFileString(`${folder}/node_modules/evidence`)).toBe(
+          "unique\n",
+        );
+      }),
+    ),
+  );
   it.effect.each([
     {
       name: "a Git repository in a subfolder",
@@ -2152,6 +2181,22 @@ describe("storage cleanup reports and local file policies", () => {
           expect(yield* fixture.fs.exists(`${folder}/notes.md`)).toBe(true);
         }),
       ),
+  );
+  it.live("keeps ignored node_modules under the local-files policy", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
+        setPolicy("any-local-files");
+        yield* fs.makeDirectory(`${worktree}/node_modules`, { recursive: true });
+        yield* fs.writeFileString(`${worktree}/node_modules/evidence`, "unique\n");
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Has ignored files (node_modules/)",
+        });
+        expect(yield* fs.readFileString(`${worktree}/node_modules/evidence`)).toBe("unique\n");
+      }),
+    ),
   );
   it.effect("keeps a thread's worktree folder that lost its .git link", () =>
     runCleanupTest(

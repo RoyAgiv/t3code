@@ -17,6 +17,11 @@ import * as ServerConfig from "../../config.ts";
 import type * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../../worktreesDirectory.ts";
+import {
+  externalScratchConfig,
+  isExternalStoragePath,
+  verifyExternalScratch,
+} from "../../project/ExternalScratch.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 
 /**
@@ -96,9 +101,12 @@ const make = Effect.gen(function* () {
       const worktreesSetting = currentSettings.worktreesDirectory;
       const submodules = resolveProjectSettings(currentSettings, input.projectId).settings
         .worktreeSubmodules;
+      const external = externalScratchConfig(
+        typeof config.baseDir === "string" ? config.baseDir : undefined,
+      );
       const parent = resolveWorktreesDirectory(
         worktreesSetting,
-        config.worktreesDir,
+        external?.worktreesRoot ?? config.worktreesDir,
         path,
         yield* HostProcess.HomeDirectory,
       );
@@ -107,6 +115,19 @@ const make = Effect.gen(function* () {
           code: "invalid_request",
           message:
             "This environment's worktree location is not usable. Fix it in Settings → Storage.",
+        });
+      }
+      if (
+        external?.worktreesRoot &&
+        (yield* Effect.promise(() => isExternalStoragePath(external.worktreesRoot!, parent)))
+      ) {
+        yield* Effect.tryPromise({
+          try: () => verifyExternalScratch({ ...external, root: external.worktreesRoot! }),
+          catch: () =>
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "External worktree storage is unavailable.",
+            }),
         });
       }
       // Thread worktree paths are stored trimmed, so the folder must not end in whitespace the branch

@@ -65,6 +65,11 @@ import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree, WORKTREE_REMOVE_TIMEOUT_MS } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
+  externalScratchConfig,
+  isExternalStoragePath,
+  verifyExternalScratch,
+} from "../project/ExternalScratch.ts";
+import {
   parseRemoteNames,
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
@@ -1153,7 +1158,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const { stateDir, worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
+  const { baseDir, stateDir, worktreesDir, worktreeCheckoutCacheDir } =
+    yield* ServerConfig.ServerConfig;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
@@ -7592,9 +7598,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const repoName = path.basename(path.resolve(input.cwd));
     let worktreePath = input.path;
     if (worktreePath == null) {
+      const external = externalScratchConfig(typeof baseDir === "string" ? baseDir : undefined);
+      const setting = options?.worktreesDirectory ?? "";
       const parentDir = resolveWorktreesDirectory(
-        options?.worktreesDirectory ?? "",
-        worktreesDir,
+        setting,
+        external?.worktreesRoot ?? worktreesDir,
         path,
         yield* HostProcess.HomeDirectory,
       );
@@ -7627,6 +7635,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     // Later steps run git inside the worktree, so resolve a relative path the way worktree add does.
     worktreePath = path.resolve(input.cwd, worktreePath);
+    const externalTarget = externalScratchConfig(typeof baseDir === "string" ? baseDir : undefined);
+    if (
+      externalTarget?.worktreesRoot &&
+      (yield* Effect.promise(() =>
+        isExternalStoragePath(externalTarget.worktreesRoot!, worktreePath),
+      ))
+    ) {
+      yield* Effect.tryPromise({
+        try: () =>
+          verifyExternalScratch({ ...externalTarget, root: externalTarget.worktreesRoot! }),
+        catch: (cause) =>
+          new GitCommandError({
+            operation: "GitVcsDriver.createWorktree",
+            command: "git worktree add",
+            cwd: input.cwd,
+            detail: `External worktree storage is unavailable: ${String(cause)}`,
+          }),
+      });
+    }
     // Read before the branch exists, so a missing pattern file leaves nothing behind.
     const sparsePatterns = yield* readWorktreeSparsePatterns(input.cwd, input.refName);
     const newRefName = input.newRefName;

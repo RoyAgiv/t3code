@@ -5485,6 +5485,95 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }).pipe(withGitFileProtocol),
     );
 
+    it.effect(
+      "creates default worktrees on verified external storage and fails closed after loss",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const mount = NodeFS.realpathSync.native(yield* makeTmpDir("t3-worktree-external-"));
+          const scratch = NodePath.join(mount, "scratch");
+          const worktrees = NodePath.join(mount, "worktrees");
+          const helper = NodePath.join(mount, "status.cjs");
+          const uuid = "C179E497-B0E8-4B95-A673-61FF4E7A27C7";
+          yield* fs.makeDirectory(scratch);
+          yield* fs.makeDirectory(worktrees);
+          const status = (ok: boolean) =>
+            NodeFS.writeFileSync(
+              helper,
+              `console.log(${JSON.stringify(JSON.stringify({ ok, volumeUUID: uuid, mountPath: mount, mountLine: "/dev/test on x (apfs, local)" }))})`,
+            );
+          status(true);
+          const vars = {
+            T3CODE_EXTERNAL_SCRATCH_ROOT: scratch,
+            T3CODE_EXTERNAL_WORKTREES_ROOT: worktrees,
+            T3CODE_STORAGE_NODE: process.execPath,
+            T3CODE_STORAGE_HELPER: helper,
+            T3CODE_STORAGE_VOLUME_UUID: uuid,
+          };
+          for (const [key, value] of Object.entries(vars)) vi.stubEnv(key, value);
+          yield* Effect.gen(function* () {
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const created = yield* driver.createWorktree({
+              cwd,
+              path: null,
+              refName: initialBranch,
+              newRefName: "external-test",
+            });
+            assert.isTrue(created.worktree.path.startsWith(worktrees + NodePath.sep));
+            status(false);
+            const failure = yield* driver
+              .createWorktree({
+                cwd,
+                path: null,
+                refName: initialBranch,
+                newRefName: "external-after-loss",
+              })
+              .pipe(Effect.flip);
+            assert.include(failure.detail, "External worktree storage is unavailable");
+            assert.equal(yield* git(cwd, ["branch", "--list", "external-after-loss"]), "");
+            const explicit = yield* driver
+              .createWorktree(
+                { cwd, path: null, refName: initialBranch, newRefName: "external-explicit" },
+                { worktreesDirectory: worktrees },
+              )
+              .pipe(Effect.flip);
+            assert.include(explicit.detail, "External worktree storage is unavailable");
+            const direct = yield* driver
+              .createWorktree({
+                cwd,
+                path: NodePath.join(worktrees, "direct"),
+                refName: initialBranch,
+                newRefName: "external-direct",
+              })
+              .pipe(Effect.flip);
+            assert.include(direct.detail, "External worktree storage is unavailable");
+            const alias = NodePath.join(mount, "worktrees-alias");
+            NodeFS.symlinkSync(worktrees, alias);
+            const aliased = yield* driver
+              .createWorktree(
+                { cwd, path: null, refName: initialBranch, newRefName: "external-alias" },
+                { worktreesDirectory: alias },
+              )
+              .pipe(Effect.flip);
+            assert.include(aliased.detail, "External worktree storage is unavailable");
+            const local = yield* makeTmpDir("local-worktree-exception-");
+            const allowed = yield* driver.createWorktree(
+              { cwd, path: null, refName: initialBranch, newRefName: "local-exception" },
+              { worktreesDirectory: local },
+            );
+            assert.isTrue(allowed.worktree.path.startsWith(local + NodePath.sep));
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                vi.unstubAllEnvs();
+              }),
+            ),
+          );
+        }),
+    );
+
     it.effect("creates worktrees under the configured worktrees directory", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;

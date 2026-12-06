@@ -989,9 +989,7 @@ const make = Effect.gen(function* () {
       appendTruncationMarker: true,
     });
     if (ignored.stdoutTruncated) return "ignored files exceed the inspection limit";
-    const file = ignored.stdout
-      .split("\0")
-      .find((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry));
+    const file = ignored.stdout.split("\0").find((entry) => entry !== "");
     return file === undefined ? null : `has ignored files (${file})`;
   });
 
@@ -1274,7 +1272,7 @@ const make = Effect.gen(function* () {
         return "folder is a symbolic link";
       // Every file here is untracked, and only "tracked-changes" lets cleanup delete those.
       if (rules.worktreeKeepWhen !== "tracked-changes") {
-        const file = (yield* fs.readDirectory(folder)).find((name) => name !== "node_modules");
+        const file = (yield* fs.readDirectory(folder))[0];
         if (file !== undefined) return `has local files (${file})`;
       }
       // Each run of a scheduled task works on what its earlier runs left in the folder.

@@ -108,7 +108,11 @@ const make = Effect.gen(function* () {
     if (
       folder === undefined ||
       scratchRoot === undefined ||
-      (yield* realPath(path.dirname(folder))) !== (yield* realPath(scratchRoot)) ||
+      ((yield* realPath(path.dirname(folder))) !== (yield* realPath(scratchRoot)) &&
+        (!isScratch ||
+          Option.isNone(project) ||
+          (yield* realPath(path.dirname(folder))) !==
+            (yield* realPath(project.value.workspaceRoot)))) ||
       !(isScratch || alreadyPromoted)
     ) {
       return yield* new ThreadWorkspaceError({

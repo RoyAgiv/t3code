@@ -14,6 +14,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isFilesystemRoot, managedWorktreesDirectories } from "../worktreesDirectory.ts";
+import { externalScratchConfig } from "../project/ExternalScratch.ts";
 
 export class UnknownWorkspaceError extends Schema.TaggedError<UnknownWorkspaceError>()(
   "UnknownWorkspaceError",
@@ -81,7 +82,13 @@ export const make = Effect.gen(function* () {
         path,
         home,
       );
-      const managed = (yield* Effect.forEach(managedDirectories, (root) =>
+      const external = externalScratchConfig(
+        typeof config.baseDir === "string" ? config.baseDir : undefined,
+      );
+      const roots = external?.worktreesRoot
+        ? [...managedDirectories, external.worktreesRoot]
+        : managedDirectories;
+      const managed = (yield* Effect.forEach(roots, (root) =>
         resolveRoot(root),
       )).filter((root) => root !== null);
       if (managed.some(within)) return true;
