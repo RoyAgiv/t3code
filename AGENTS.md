@@ -70,7 +70,7 @@ We need to be on the same page with terminology. When communicating, use this la
 
 ## Hit every surface
 
-The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Before calling frontend work done, walk this list and say which entries applied:
+The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Relevant frontend verification paths:
 
 - **Entry points.** A behavior reachable from the chat view is usually also reachable from Settings, the command palette, and a keybinding. Fixing one is not fixing the feature.
 - **Clients.** Web, desktop (wraps web, adds Electron shell/IPC), and mobile (React Native, separate navigation). Shared logic lives in `packages/client-runtime`
@@ -111,10 +111,9 @@ An empty database is a bad test. Seed your worktree's `.t3` with a copy of real 
 
 - Smallest proof that the change works. `vp test run <files>` for the tests you touched, targeted lint and typecheck for the scope you changed.
 - Test meaningful logic or observable behavior. Do not render components to static markup to assert props or attributes, or add tests that merely assert callback wiring or mirror the implementation.
-- **Do not run repo-wide checks.** No `vp check`, no `vp run -r test`, no `vp run -r typecheck` unless I ask. CI owns the full suite.
 - Backend behavior changes ship with focused tests for that behavior.
 - The server is event-sourced and its async flows emit typed receipts. Wait on receipts and worker drains, never on sleeps or polling. A test that needs a timeout to pass is wrong.
-- When verification needs a real client, the primary agent should check user-visible frontend changes once after integration via `test-t3-app` (web) or `test-t3-mobile` (mobile). Reuse suitable task-owned dev server and browser. Ordinary verification of Roy’s assigned work needs no separate approval.
+- Client verification helpers: `test-t3-app` (web) and `test-t3-mobile` (mobile).
 
 For authorized mobile verification, run `node scripts/mobile-native-client.ts ensure <ios|android> <device-id>` on the simulator host before Metro. It checks local Expo fingerprint and builds/installs missing or stale clients. See `test-t3-mobile`.
 
@@ -144,7 +143,7 @@ Default to Telegraphic English for agent-facing skills, instructions, prompts an
 
 - Do not commit implementation plans, research notes, or agent scratch files. Keep temporary working material outside the worktree. `.plans/` is gitignored only as a safety net for legacy tooling.
 - Update existing tracking items when used. Fork assignments proceed directly. See `CONTRIBUTING.md` for external proposals.
-- A merged PR is the implementation record. Close or update its tracking item when the work lands; do not preserve a second checklist in the repository.
+- A merged PR is the implementation record.
 
 ## How it works
 
@@ -154,7 +153,7 @@ Full glossary with file links: `docs/internals/glossary.md`
 
 ## Where code lives
 
-- `apps/server` - WebSocket, orchestration, providers, checkpointing. Effect-heavy: read `.repos/effect-smol/LLMS.md` before writing Effect code.
+- `apps/server` - WebSocket, orchestration, providers, checkpointing. Effect reference: `.repos/effect-smol/LLMS.md`.
 - `apps/web` - React/Vite UI. `apps/desktop` wraps it, `apps/mobile` is React Native, `apps/marketing` is the site.
 - `packages/contracts` - Effect/Schema contracts plus small derived helpers. No heavy runtime logic.
 - `packages/shared` - shared runtime utils, subpath exports, no barrel.
