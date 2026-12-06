@@ -52,6 +52,7 @@ import {
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import { externalScratchConfig, makeExternalStorageGuards } from "../project/ExternalScratch.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -362,6 +363,7 @@ const isGitCommandError = Schema.is(GitCommandError);
 
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const { verifyExternalScratch, isExternalStoragePath } = yield* makeExternalStorageGuards;
   const path = yield* Path.Path;
   const digest = yield* Digest.Digest;
   const config = yield* ServerConfig.ServerConfig;
@@ -859,10 +861,15 @@ const make = Effect.gen(function* () {
     taskPlan: TaskFolderPlan,
     branch: string,
   ) {
+    const setting = (yield* settings.getSettings.pipe(
+      Effect.orElseSucceed(() => ({ worktreesDirectory: "" })),
+    )).worktreesDirectory;
+    const external = externalScratchConfig(
+      typeof config.baseDir === "string" ? config.baseDir : undefined,
+    );
     const parent = resolveWorktreesDirectory(
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
-        .worktreesDirectory,
-      config.worktreesDir,
+      setting,
+      external?.worktreesRoot ?? config.worktreesDir,
       path,
       yield* HostProcess.HomeDirectory,
     );
@@ -872,6 +879,21 @@ const make = Effect.gen(function* () {
         detail:
           "The worktree location must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.",
       });
+    }
+    const storageFailure = (cause: unknown) =>
+      new TaskFolderError({
+        operation: "create",
+        detail: `External worktree storage is unavailable: ${String(cause)}`,
+      });
+    if (
+      external?.worktreesRoot &&
+      (yield* isExternalStoragePath(external.worktreesRoot, parent).pipe(
+        Effect.mapError(storageFailure),
+      ))
+    ) {
+      yield* verifyExternalScratch({ ...external, root: external.worktreesRoot }).pipe(
+        Effect.mapError(storageFailure),
+      );
     }
     const hash = yield* digest.digest(
       Digest.sha256,

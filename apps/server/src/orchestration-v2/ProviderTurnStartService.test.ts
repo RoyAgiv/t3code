@@ -1,3 +1,4 @@
+import * as NodeChildProcessSpawner from "@effect/platform-node/NodeChildProcessSpawner";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "vite-plus/test";
@@ -171,6 +172,7 @@ function startWithMissingWorktree(
   );
   const listLocalBranchNames = vi.fn(() => Effect.succeed(["feature/restore"]));
   const layer = ProviderTurnStart.layer.pipe(
+    Layer.provide(NodeChildProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer))),
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
@@ -318,6 +320,7 @@ const restoreLeaseFiles = new Set<string>();
 // Each build is a server start over the same disk.
 const layerRestoreLeaseTest = () =>
   layerThreadWorktreeRestore.pipe(
+    Layer.provide(NodeChildProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer))),
     Layer.provide(
       Layer.mergeAll(
         layerNoTaskFolders,
@@ -421,6 +424,7 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
   }).pipe(
     Effect.provide(
       layerThreadWorktreeRestore.pipe(
+        Layer.provide(NodeChildProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer))),
         Layer.provide(
           Layer.mergeAll(
             layerNoTaskFolders,
@@ -482,6 +486,7 @@ it.each([
   }).pipe(
     Effect.provide(
       layerThreadWorktreeRestore.pipe(
+        Layer.provide(NodeChildProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer))),
         Layer.provide(
           Layer.mergeAll(
             layerNoTaskFolders,
@@ -512,6 +517,91 @@ it.each([
   );
   expect(makeDirectory).toHaveBeenCalledTimes(input.recreated ? 1 : 0);
 });
+
+effectIt.effect(
+  "refuses to resume an external scratch thread while its verified mount is unavailable",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* Effect.promise(() => import("node:fs/promises"));
+      const os = yield* Effect.promise(() => import("node:os"));
+      const nodePath = yield* Effect.promise(() => import("node:path"));
+      const mount = yield* Effect.promise(async () =>
+        fs.realpath(await fs.mkdtemp(nodePath.join(os.tmpdir(), "t3-resume-guard-"))),
+      );
+      const nativeFs = yield* FileSystem.FileSystem.pipe(Effect.provide(NodeServices.layer));
+      const root = nodePath.join(mount, "scratch");
+      const helper = nodePath.join(mount, "status.cjs");
+      const uuid = "C179E497-B0E8-4B95-A673-61FF4E7A27C7";
+      yield* Effect.promise(() => fs.mkdir(root));
+      const status = (ok: boolean) =>
+        fs.writeFile(
+          helper,
+          `console.log(${JSON.stringify(JSON.stringify({ ok, volumeUUID: uuid, mountPath: mount, mountLine: "/dev/test on x (apfs, local)" }))})`,
+        );
+      yield* Effect.promise(() => status(false));
+      const vars = {
+        T3CODE_EXTERNAL_SCRATCH_ROOT: root,
+        T3CODE_STORAGE_NODE: process.execPath,
+        T3CODE_STORAGE_HELPER: helper,
+        T3CODE_STORAGE_VOLUME_UUID: uuid,
+      };
+      const saved = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
+      for (const [key, value] of Object.entries(vars)) vi.stubEnv(key, value);
+      const makeDirectory = vi.fn(() => Effect.void);
+      const folder = nodePath.join(root, "thread");
+      yield* Effect.gen(function* () {
+        const { restore } = yield* ThreadWorktreeRestore;
+        const thread = {
+          id: ThreadId.make("thread_external_resume"),
+          projectId: ProjectId.make("project_external_resume"),
+          worktreePath: folder,
+          branch: null,
+        };
+        const failed = yield* Effect.flip(restore(thread));
+        expect(failed._tag).toBe("WorktreeRecreateError");
+        expect(makeDirectory).not.toHaveBeenCalled();
+        yield* Effect.promise(() => status(true));
+        yield* restore(thread);
+        expect(makeDirectory).toHaveBeenCalledTimes(1);
+      }).pipe(
+        Effect.provide(
+          layerThreadWorktreeRestore.pipe(
+            Layer.provide(NodeChildProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer))),
+            Layer.provide(
+              Layer.mergeAll(
+                NodeCrypto.layer,
+                layerNoTaskFolders,
+                Layer.succeed(FileSystem.FileSystem, {
+                  ...nativeFs,
+                  exists: () => Effect.succeed(false),
+                  realPath: (target: string) => Effect.succeed(target),
+                  makeDirectory,
+                } as never),
+                Path.layer,
+                Layer.mock(ServerConfig.ServerConfig)({
+                  baseDir: "/tmp/t3-home",
+                  worktreesDir: managedWorktreesDir,
+                } as ServerConfig.ServerConfig["Service"]),
+                ServerSettings.layerTest(),
+                Layer.mock(GitWorkflow.GitWorkflowService)({}),
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () => Effect.succeedSome({ workspaceRoot: root } as never),
+                }),
+              ),
+            ),
+          ),
+        ),
+        Effect.ensuring(
+          Effect.promise(async () => {
+            for (const [key, value] of Object.entries(saved)) {
+              vi.stubEnv(key, value);
+            }
+            await fs.rm(mount, { recursive: true, force: true });
+          }),
+        ),
+      );
+    }),
+);
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
@@ -1399,6 +1489,7 @@ function makeLocalCommandHarness(input: {
   const markSetupPending = vi.fn(() => Effect.void);
   const setupDone = vi.fn<ThreadWorktreeRestore["Service"]["setupDone"]>(() => Effect.void);
   const layer = ProviderTurnStart.layer.pipe(
+    Layer.provide(NodeChildProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer))),
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({

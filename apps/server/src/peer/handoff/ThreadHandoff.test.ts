@@ -1,3 +1,4 @@
+import { vi } from "vite-plus/test";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -787,6 +788,57 @@ it.live.each(["branch diverged"] as const)(
         ).toEqual([]);
       }),
     ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a handoff fails safely when external workspace storage is unavailable", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(boxRepo, path.join(root, "box-state"), turns);
+      const a = yield* makeLaptop(laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+      const scratch = path.join(root, "external-scratch");
+      const worktrees = path.join(root, "external-worktrees");
+      const helper = path.join(root, "status.cjs");
+      yield* fileSystem.makeDirectory(scratch);
+      yield* fileSystem.makeDirectory(worktrees);
+      yield* fileSystem.writeFileString(helper, "console.log(JSON.stringify({ok:false}))");
+      const vars = {
+        T3CODE_EXTERNAL_SCRATCH_ROOT: scratch,
+        T3CODE_EXTERNAL_WORKTREES_ROOT: worktrees,
+        T3CODE_STORAGE_NODE: process.execPath,
+        T3CODE_STORAGE_HELPER: helper,
+        T3CODE_STORAGE_VOLUME_UUID: "C179E497-B0E8-4B95-A673-61FF4E7A27C7",
+      };
+      const saved = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
+      for (const [key, value] of Object.entries(vars)) vi.stubEnv(key, value);
+      yield* Effect.gen(function* () {
+        const failed = yield* a.handoff
+          .start({ threadId, environmentId: box.environmentId })
+          .pipe(Effect.flip);
+        expect(failed.message).toContain("External worktree storage is unavailable");
+        const here = yield* a.orchestrator.getThreadProjection(threadId);
+        expect(here.thread.handoff).toMatchObject({ state: "failed" });
+        expect(
+          (yield* b.orchestrator.getShellSnapshot()).threads.filter((shell) =>
+            shell.title.includes("Flaky"),
+          ),
+        ).toEqual([]);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            for (const [key, value] of Object.entries(saved)) {
+              vi.stubEnv(key, value);
+            }
+          }),
+        ),
+      );
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
 );
 
 it.live(

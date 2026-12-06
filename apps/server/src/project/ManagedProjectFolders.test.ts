@@ -1,3 +1,4 @@
+import { vi } from "vite-plus/test";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -463,4 +464,81 @@ it.effect("preserves an owned named project folder when interrupted after commit
       },
     );
   }),
+);
+
+it.effect(
+  "allocates on verified external storage and refuses new folders when the guard fails",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* Effect.promise(() => import("node:fs/promises"));
+      const os = yield* Effect.promise(() => import("node:os"));
+      const path = yield* Effect.promise(() => import("node:path"));
+      const mount = yield* Effect.promise(async () =>
+        fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "t3-external-test-"))),
+      );
+      const root = path.join(mount, "scratch");
+      const helper = path.join(mount, "status.cjs");
+      const uuid = "C179E497-B0E8-4B95-A673-61FF4E7A27C7";
+      yield* Effect.promise(() => fs.mkdir(root));
+      const setStatus = (ok: boolean) =>
+        fs.writeFile(
+          helper,
+          `console.log(${JSON.stringify(JSON.stringify({ ok, volumeUUID: uuid, mountPath: mount, mountLine: "/dev/test on x (apfs, local)" }))})`,
+        );
+      yield* Effect.promise(() => setStatus(true));
+      const keys = [
+        "T3CODE_EXTERNAL_SCRATCH_ROOT",
+        "T3CODE_STORAGE_NODE",
+        "T3CODE_STORAGE_HELPER",
+        "T3CODE_STORAGE_VOLUME_UUID",
+      ] as const;
+      const old = keys.map((key) => process.env[key]);
+      keys.forEach((key, index) => vi.stubEnv(key, [root, process.execPath, helper, uuid][index]));
+      try {
+        yield* withScratch(({ baseDir }) =>
+          Effect.gen(function* () {
+            const scratch = yield* ManagedProjectFolders.ManagedProjectFolders;
+            const projects = yield* ProjectService.ProjectService;
+            yield* Effect.promise(() => fs.mkdir(path.join(baseDir, "scratch")));
+            const legacyId = ProjectId.make("project:legacy-external-test");
+            yield* projects.bootstrap({
+              commandId: CommandId.make("command:legacy-external-test"),
+              projectId: legacyId,
+              title: "No project",
+              workspaceRoot: path.join(baseDir, "scratch"),
+            });
+            assert.isTrue(yield* scratch.isScratchProject(legacyId));
+            const legacyFolder = yield* scratch.folderForThread({
+              projectId: legacyId,
+              threadId: ThreadId.make("thread:legacy-child"),
+              text: "legacy",
+            });
+            assert.isTrue(Option.isSome(legacyFolder));
+            if (Option.isSome(legacyFolder)) assert.equal(path.dirname(legacyFolder.value), root);
+            const { projectId } = yield* scratch.ensureScratchProject;
+            const folder = yield* scratch.folderForThread({
+              projectId,
+              threadId: ThreadId.make("thread:external-test"),
+              text: "test",
+            });
+            assert.isTrue(Option.isSome(folder));
+            if (Option.isSome(folder)) assert.equal(path.dirname(folder.value), root);
+            yield* Effect.promise(() => setStatus(false));
+            const failed = yield* Effect.flip(
+              scratch.folderForThread({
+                projectId,
+                threadId: ThreadId.make("thread:unmounted"),
+                text: "test",
+              }),
+            );
+            assert.equal(failed._tag, "ScratchFolderError");
+          }),
+        );
+      } finally {
+        keys.forEach((key, i) =>
+          old[i] === undefined ? delete process.env[key] : (process.env[key] = old[i]),
+        );
+        yield* Effect.promise(() => fs.rm(mount, { recursive: true, force: true }));
+      }
+    }),
 );

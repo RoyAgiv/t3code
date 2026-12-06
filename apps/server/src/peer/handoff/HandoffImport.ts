@@ -17,6 +17,7 @@ import * as ServerConfig from "../../config.ts";
 import type * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../../worktreesDirectory.ts";
+import { externalScratchConfig, makeExternalStorageGuards } from "../../project/ExternalScratch.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 
 /**
@@ -48,6 +49,7 @@ const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
+  const { verifyExternalScratch, isExternalStoragePath } = yield* makeExternalStorageGuards;
   const git = yield* HandoffGit.HandoffGit;
   const uploadOwners = yield* PendingUploadOwners.PendingUploadOwners;
 
@@ -96,9 +98,12 @@ const make = Effect.gen(function* () {
       const worktreesSetting = currentSettings.worktreesDirectory;
       const submodules = resolveProjectSettings(currentSettings, input.projectId).settings
         .worktreeSubmodules;
+      const external = externalScratchConfig(
+        typeof config.baseDir === "string" ? config.baseDir : undefined,
+      );
       const parent = resolveWorktreesDirectory(
         worktreesSetting,
-        config.worktreesDir,
+        external?.worktreesRoot ?? config.worktreesDir,
         path,
         yield* HostProcess.HomeDirectory,
       );
@@ -108,6 +113,21 @@ const make = Effect.gen(function* () {
           message:
             "This environment's worktree location is not usable. Fix it in Settings → Storage.",
         });
+      }
+      const storageFailure = () =>
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "External worktree storage is unavailable.",
+        });
+      if (
+        external?.worktreesRoot &&
+        (yield* isExternalStoragePath(external.worktreesRoot, parent).pipe(
+          Effect.mapError(storageFailure),
+        ))
+      ) {
+        yield* verifyExternalScratch({ ...external, root: external.worktreesRoot }).pipe(
+          Effect.mapError(storageFailure),
+        );
       }
       // Thread worktree paths are stored trimmed, so the folder must not end in whitespace the branch
       // keeps. A branch like "\u00a0.\u00a0" trims to ".", which would name the parent itself.
