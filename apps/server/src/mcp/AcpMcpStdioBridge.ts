@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { discardResponseBody, responsePayloads } from "@t3tools/shared/mcpResponsePayloads";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 
 import {
   MCP_TOOL_EXPOSURE_HEADER,
@@ -51,6 +52,14 @@ interface JsonRpcEnvelope {
 }
 
 const MCP_PROTOCOL_VERSION = "2025-06-18";
+
+// Loopback traffic needs no compression and must not wait on server compression workers.
+function localEncodingHeaders(endpoint: string): Record<string, string> {
+  const url = URL.parse(endpoint);
+  return url?.protocol === "http:" && isLocalLoopbackHost(url.hostname)
+    ? { "accept-encoding": "identity" }
+    : {};
+}
 
 export interface AcpMcpStdioBridgeOptions {
   readonly endpoint: string;
@@ -108,6 +117,7 @@ export const mcpToolSession = (
   let nextId = 0;
 
   const headers = () => ({
+    ...localEncodingHeaders(options.endpoint),
     accept: "application/json, text/event-stream",
     authorization: options.authorization,
     ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
@@ -251,6 +261,7 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
             fetchImplementation(options.endpoint, {
               method: "POST",
               headers: {
+                ...localEncodingHeaders(options.endpoint),
                 "content-type": "application/json",
                 accept: "application/json, text/event-stream",
                 authorization: options.authorization,
