@@ -27,6 +27,7 @@ import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProjectService from "./ProjectService.ts";
+import { externalScratchConfig, makeExternalStorageGuards } from "./ExternalScratch.ts";
 
 export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailableError>()(
   "ScratchUnavailableError",
@@ -69,7 +70,7 @@ export class ScratchProjectError extends Schema.TaggedError<ScratchProjectError>
 
 /** Where No project threads keep their folders, whether or not this T3 home allows them. */
 export const scratchFolderRoot = (baseDir: string, path: Path.Path) =>
-  path.resolve(baseDir, "scratch");
+  externalScratchConfig(baseDir)?.root ?? path.resolve(baseDir, "scratch");
 
 export type ScratchError = ScratchUnavailableError | ScratchFolderError | ScratchProjectError;
 
@@ -230,11 +231,21 @@ const isGitMissing = (error: GitManagerServiceError) =>
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
+  const { verifyExternalScratch } = yield* makeExternalStorageGuards;
   const path = yield* Path.Path;
   const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const projects = yield* ProjectService.ProjectService;
   const random = yield* SecureRandom.SecureRandom;
+  const externalScratch = externalScratchConfig(config.baseDir);
+  const verifyScratch =
+    externalScratch === null
+      ? Effect.void
+      : verifyExternalScratch(externalScratch).pipe(
+          Effect.mapError(
+            (cause) => new ScratchFolderError({ folder: externalScratch.root, cause }),
+          ),
+        );
 
   // Non-recursive mkdir atomically claims a name; racers move on after AlreadyExists.
   const claimFreeFolder = Effect.fnUntraced(function* <E>(
@@ -312,6 +323,7 @@ const make = Effect.gen(function* () {
   const ensureScratchProject: ManagedProjectFolders["Service"]["ensureScratchProject"] = Effect.gen(
     function* () {
       const probedRoot = yield* scratchProbe.pipe(Effect.flatMap(Effect.fromResult));
+      yield* verifyScratch;
       yield* makeScratchFolder(probedRoot);
       const workspaceRoot = yield* scratchProjectRoot(probedRoot);
       const id = yield* random
@@ -361,8 +373,17 @@ const make = Effect.gen(function* () {
     scratchRoot.pipe(
       Effect.flatMap(
         Option.match({
-          onNone: () => Effect.succeed(false),
-          onSome: (root) => isScratchRoot(projectId, root),
+          onNone: () =>
+            externalScratch === null
+              ? Effect.succeed(false)
+              : isScratchRoot(projectId, path.resolve(config.baseDir, "scratch")),
+          onSome: (root) =>
+            isScratchRoot(projectId, root).pipe(
+              Effect.filterOrElse(
+                (matches) => matches || externalScratch === null,
+                () => isScratchRoot(projectId, path.resolve(config.baseDir, "scratch")),
+              ),
+            ),
         }),
       ),
     );
@@ -372,7 +393,12 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const root = yield* scratchRoot;
     if (Option.isNone(root)) return Option.none();
-    if (!(yield* isScratchRoot(input.projectId, root.value))) return Option.none();
+    const current = yield* isScratchRoot(input.projectId, root.value);
+    const legacy =
+      externalScratch !== null &&
+      (yield* isScratchRoot(input.projectId, path.resolve(config.baseDir, "scratch")));
+    if (!current && !legacy) return Option.none();
+    yield* verifyScratch;
     const date = DateTime.formatIso(yield* DateTime.now).slice(0, 10);
     const words = folderWords(input.text);
     const id = input.threadId.toLowerCase().replace(/[^a-z0-9]/g, "");

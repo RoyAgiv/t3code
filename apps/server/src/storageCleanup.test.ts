@@ -1,3 +1,4 @@
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -681,6 +682,7 @@ const runCleanupTest = <A, E>(
     E,
     | FileSystem.FileSystem
     | Digest.Digest
+    | ChildProcessSpawner.ChildProcessSpawner
     | ServerConfig.ServerConfig
     | GitVcsDriver.GitVcsDriver
     | Path.Path
@@ -1114,6 +1116,113 @@ it.live.each([
       expect(yield* fs.exists(root)).toBe(outcome === "kept");
     }),
   ),
+);
+
+const mergedTaskFolderWithGitlink = (unregisteredGitlinkFiles: boolean) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { service, fs, repo, command, setTaskFolders, setThreads, setBranchPullRequests } =
+        yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnMerge: true,
+          worktreeOnDelete: true,
+          worktreeAfterDays: null,
+          worktreeSettledAfterDays: null,
+        });
+      const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+      yield* command(remote, ["init", "--bare", "-b", "main"]);
+      yield* command(repo, ["remote", "add", "origin", remote]);
+      const folder = `${repo}/nested`;
+      yield* fs.makeDirectory(folder, { recursive: true });
+      yield* command(folder, ["init", "-b", "main"]);
+      yield* command(folder, ["config", "user.email", "cleanup@example.test"]);
+      yield* command(folder, ["config", "user.name", "Cleanup test"]);
+      yield* fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+      yield* command(folder, ["add", "."]);
+      yield* command(folder, ["commit", "-m", "initial"]);
+      // An embedded repository added without a .gitmodules entry is recorded as a gitlink.
+      yield* command(repo, ["add", "nested"]);
+      if (unregisteredGitlinkFiles) {
+        const commit = (yield* command(folder, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* command(repo, ["update-index", "--add", "--cacheinfo", `160000,${commit},other`]);
+      }
+      yield* command(repo, ["commit", "-m", "record nested gitlink"]);
+      yield* command(repo, ["push", "origin", "main"]);
+      const context = yield* Layer.build(
+        layerTaskFoldersWithGit({
+          workspaceRoot: repo,
+          trackedFolders: [{ name: "nested", path: folder }],
+          thread: null,
+        }).pipe(Layer.provide(NodeCrypto.layer)),
+      );
+      const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+      const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+      const { taskFolder } = yield* taskFolders.create({
+        plan: plan!,
+        branch: "task",
+        projectStart: { refName: "main", baseRefName: "main" },
+        startFromOrigin: false,
+        projectCommands: "permitted",
+      });
+      const root = taskFolder.root;
+      const projectCheckout = taskFolder.projectPath;
+      // Git status cannot see files inside a gitlink directory without its own repository.
+      if (unregisteredGitlinkFiles)
+        yield* fs.writeFileString(`${projectCheckout}/other/precious.txt`, "local\n");
+      yield* fs.writeFileString(`${projectCheckout}/tracked.txt`, "shipped\n");
+      yield* command(projectCheckout, ["commit", "-m", "ship", "--", "tracked.txt"]);
+      yield* command(projectCheckout, ["push", "origin", "task"]);
+      yield* command(repo, ["merge", "--no-ff", "-m", "merge pull request", "task"]);
+      yield* command(repo, ["push", "origin", "main"]);
+      setBranchPullRequests({
+        task: {
+          number: 7,
+          title: "Task",
+          url: "https://github.com/example/repo/pull/7",
+          baseRef: "main",
+          headRef: "task",
+          headSha: (yield* command(repo, ["rev-parse", "task"])).stdout.trim(),
+          state: "merged",
+          repositoryKey: null,
+          updatedAt: "2026-06-08T12:00:00.000Z",
+        } as GitManager.GitBranchPullRequest,
+      });
+      setTaskFolders(taskFolders);
+      setThreads([
+        shell({
+          branch: "task",
+          worktreePath: projectCheckout,
+          status: "completed",
+          createdAt: at(-3 * DAY_MS),
+          latestRunCompletedAt: at(-2 * DAY_MS),
+          updatedAt: at(-2 * DAY_MS),
+        }),
+      ]);
+
+      const report = yield* service.runNow;
+
+      if (unregisteredGitlinkFiles) {
+        expect(report.entries.find((entry) => entry.path === root)).toMatchObject({
+          outcome: "kept",
+        });
+        expect(yield* fs.exists(`${projectCheckout}/other/precious.txt`)).toBe(true);
+        return;
+      }
+      expect(report.entries.find((entry) => entry.path === root)).toMatchObject({
+        outcome: "removed",
+      });
+      expect(yield* fs.exists(root)).toBe(false);
+    }),
+  );
+
+it.live(
+  "removes a merged task folder whose outer repository records a tracked folder as a gitlink",
+  () => mergedTaskFolderWithGitlink(false),
+);
+
+it.live(
+  "keeps a merged task folder whose checkout has files inside another repository's gitlink",
+  () => mergedTaskFolderWithGitlink(true),
 );
 
 it.live("removes clean submodules recursively, including deinitialized repositories", () =>
@@ -2116,6 +2225,35 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
+  it.effect("keeps scratch node_modules under the local-files policy", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture();
+        const scratchRoot = `${fixture.config.baseDir}/scratch`;
+        const folder = `${scratchRoot}/quiet-otter`;
+        yield* fixture.fs.makeDirectory(`${folder}/node_modules`, { recursive: true });
+        yield* fixture.fs.writeFileString(`${folder}/node_modules/evidence`, "unique\n");
+        fixture.setProjectRoots([scratchRoot]);
+        fixture.setStoredWorktreePaths([]);
+        fixture.setPolicy("any-local-files");
+        fixture.setThreads([
+          shell({ worktreePath: folder, settledAt: at(-20 * DAY_MS), status: "completed" }),
+        ]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries).toEqual([
+          expect.objectContaining({
+            path: folder,
+            outcome: "kept",
+            reason: "Has local files (node_modules)",
+          }),
+        ]);
+        expect(yield* fixture.fs.readFileString(`${folder}/node_modules/evidence`)).toBe(
+          "unique\n",
+        );
+      }),
+    ),
+  );
   it.effect.each([
     {
       name: "a Git repository in a subfolder",
@@ -2231,6 +2369,23 @@ describe("storage cleanup reports and local file policies", () => {
         }),
       ),
   );
+  it.live("keeps ignored node_modules under the local-files policy", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
+        setPolicy("any-local-files");
+        yield* fs.makeDirectory(`${worktree}/node_modules`, { recursive: true });
+        yield* fs.writeFileString(`${worktree}/node_modules/evidence`, "unique\n");
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Has ignored files (node_modules/)",
+        });
+        expect(yield* fs.readFileString(`${worktree}/node_modules/evidence`)).toBe("unique\n");
+      }),
+    ),
+  );
+
   // An agent can write this manifest. Statting its store sent the Windows
   // user's NTLM credentials to attacker.test during a background sweep.
   it.live.each([
