@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off
 import * as NodeStream from "node:stream";
+import * as NodeHttp from "node:http";
 
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -162,6 +163,10 @@ describe("AcpMcpStdioBridge", () => {
       expect(JSON.parse(written[0]!)).toMatchObject({ id: 1 });
       expect(JSON.parse(written[1]!)).toMatchObject({ id: 2, result: { ok: true } });
       expect(requests[0]?.headers.get("authorization")).toBe("Bearer bridge-test");
+      expect(requests.map((request) => request.headers.get("accept-encoding"))).toEqual([
+        "identity",
+        "identity",
+      ]);
       expect(requests[1]?.headers.get("mcp-session-id")).toBe("session-42");
       expect(requests[1]?.headers.get("mcp-protocol-version")).toBe("2025-06-18");
     }),
@@ -170,11 +175,11 @@ describe("AcpMcpStdioBridge", () => {
   it.effect("acknowledges notifications silently and synthesizes errors for failed requests", () =>
     Effect.gen(function* () {
       let call = 0;
-      const { input, written, bridge } = makeHarness(() => {
+      const { input, written, requests, bridge } = makeHarness(() => {
         call += 1;
         return call === 1
           ? new Response(null, { status: 202 })
-          : new Response("upstream broke", { status: 500 });
+          : new Response("private authorization detail", { status: 403 });
       });
       const fiber = yield* Effect.forkChild(bridge);
 
@@ -186,8 +191,10 @@ describe("AcpMcpStdioBridge", () => {
       expect(written).toHaveLength(1);
       expect(JSON.parse(written[0]!)).toMatchObject({
         id: 3,
-        error: { code: -32603 },
+        error: { code: -32603, message: "T3 Code MCP endpoint responded with HTTP 403." },
       });
+      expect(requests).toHaveLength(2);
+      expect(written.join("")).not.toContain("private authorization detail");
     }),
   );
 
@@ -544,6 +551,152 @@ describe("AcpMcpStdioBridge", () => {
       yield* bridge;
       expect(seenHeaders).toEqual(["deferred-proxy"]);
       expect(written).toHaveLength(1);
+    }),
+  );
+
+  it.live("negotiates identity on real loopback HTTP for stdio and scoped tool sessions", () =>
+    Effect.gen(function* () {
+      const requests: Array<{ method: string; headers: NodeHttp.IncomingHttpHeaders }> = [];
+      const largeResult = { content: [{ type: "text", text: "local catalog data ".repeat(1024) }] };
+      const server = NodeHttp.createServer((request, response) => {
+        const chunks: Array<Buffer> = [];
+        request.on("data", (chunk: Buffer) => chunks.push(chunk));
+        request.on("end", () => {
+          if (request.method === "DELETE") {
+            requests.push({ method: "DELETE", headers: request.headers });
+            response.writeHead(204).end();
+            return;
+          }
+          const message = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            id?: string | number;
+            method: string;
+          };
+          requests.push({ method: message.method, headers: request.headers });
+          if (message.method === "notifications/initialized") {
+            response.writeHead(202).end();
+            return;
+          }
+          response.writeHead(200, {
+            "content-type": "application/json",
+            "mcp-session-id": "loopback-session",
+          });
+          response.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              result:
+                message.method === "initialize" ? { protocolVersion: "2025-06-18" } : largeResult,
+            }),
+          );
+        });
+      });
+      yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              server.once("error", reject);
+              server.listen(0, "127.0.0.1", resolve);
+            }),
+        ),
+        () =>
+          Effect.promise(() => {
+            server.closeAllConnections();
+            return new Promise<void>((resolve, reject) => {
+              server.close((error) => (error ? reject(error) : resolve()));
+            });
+          }),
+      );
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("Expected TCP server");
+      const endpoint = `http://127.0.0.1:${address.port}/mcp`;
+      const input = new NodeStream.PassThrough();
+      const written: Array<string> = [];
+      input.end(
+        [
+          { jsonrpc: "2.0", id: 1, method: "initialize" },
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { jsonrpc: "2.0", id: 2, method: "tools/list" },
+        ]
+          .map((message) => JSON.stringify(message))
+          .join("\n") + "\n",
+      );
+      yield* runAcpMcpStdioBridge({
+        endpoint,
+        authorization: "Bearer bridge-test",
+        input,
+        output: { write: (chunk) => written.push(chunk) },
+      });
+      expect(written.map((line) => JSON.parse(line))).toEqual([
+        { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } },
+        { jsonrpc: "2.0", id: 2, result: largeResult },
+      ]);
+      const result = yield* mcpToolSession({
+        endpoint,
+        authorization: "Bearer bridge-test",
+        clientName: "loopback-test",
+      }).pipe(
+        Effect.flatMap((session) => session.call("fixture_read", {})),
+        Effect.scoped,
+      );
+      expect(result).toEqual(largeResult);
+      expect(requests.map(({ method }) => method)).toEqual([
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+        "DELETE",
+      ]);
+      for (const { method, headers } of requests) {
+        expect(headers["accept-encoding"]).toBe("identity");
+        expect(headers.authorization).toBe("Bearer bridge-test");
+        if (method !== "initialize") {
+          expect(headers["mcp-session-id"]).toBe("loopback-session");
+          expect(headers["mcp-protocol-version"]).toBe("2025-06-18");
+        }
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("limits the encoding override to plain HTTP loopback endpoints", () =>
+    Effect.gen(function* () {
+      for (const [endpoint, encoding] of [
+        ["http://localhost:3773/mcp", "identity"],
+        ["http://[::1]:3773/mcp", "identity"],
+        ["https://127.0.0.1/mcp", null],
+        ["http://example.test/mcp", null],
+      ] as const) {
+        const headers: Array<string | null> = [];
+        const fetchImplementation = async (_url: string, init?: RequestInit) => {
+          headers.push(new Headers(init?.headers).get("accept-encoding"));
+          if (init?.method === "DELETE") return new Response(null, { status: 204 });
+          const message = JSON.parse(String(init?.body)) as { id?: number; method: string };
+          if (message.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          return Response.json(
+            { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18" } },
+            { headers: { "mcp-session-id": "scope-session" } },
+          );
+        };
+        const input = new NodeStream.PassThrough();
+        input.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+        yield* runAcpMcpStdioBridge({
+          endpoint,
+          authorization: "Bearer bridge-test",
+          input,
+          output: { write: () => undefined },
+          fetchImplementation,
+        });
+        yield* mcpToolSession({
+          endpoint,
+          authorization: "Bearer bridge-test",
+          clientName: "scope-test",
+          fetchImplementation,
+        }).pipe(Effect.scoped);
+        expect(headers).toEqual([encoding, encoding, encoding, encoding]);
+      }
     }),
   );
 });
