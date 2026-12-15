@@ -86,4 +86,30 @@ describe("resolveUsageLimitsAfterProbe", () => {
     expect(resolveUsageLimitsAfterProbe({ published, probed: unsupported })).toBe(unsupported);
     expect(resolveUsageLimitsAfterProbe({ published: undefined, probed: failed })).toBe(failed);
   });
+
+  it("does not publish a previous account's quota after an account change or unknown identity", () => {
+    const firstAccount = { ...published, accountId: "account-a" };
+    const sameAccountFailure = {
+      checkedAt,
+      windows: [],
+      accountId: "account-a",
+      unavailable: { reason: "probeFailed" as const },
+    };
+    const otherAccountFailure = { ...sameAccountFailure, accountId: "account-b" };
+    const unknownAccountFailure = {
+      checkedAt,
+      windows: [],
+      unavailable: { reason: "probeFailed" as const },
+    };
+
+    expect(
+      resolveUsageLimitsAfterProbe({ published: firstAccount, probed: sameAccountFailure }),
+    ).toBe(firstAccount);
+    expect(
+      resolveUsageLimitsAfterProbe({ published: firstAccount, probed: otherAccountFailure }),
+    ).toBe(otherAccountFailure);
+    expect(
+      resolveUsageLimitsAfterProbe({ published: firstAccount, probed: unknownAccountFailure }),
+    ).toBe(unknownAccountFailure);
+  });
 });
