@@ -924,6 +924,14 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       },
     ],
     ["usage_limit", { type: "provider.rate-limit", message: "Rate limit exceeded.", status: 429 }],
+    [
+      "provider_error",
+      {
+        type: "provider.rate-limit",
+        message: "The inference service is overloaded. Please try again later.",
+        status: 429,
+      },
+    ],
   ] as const)("classifies quota/rate-limit failure as %s", ([failureClass, error]) =>
     Effect.gen(function* () {
       const { harness, thread } = yield* openResumed([
