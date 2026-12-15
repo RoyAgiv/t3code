@@ -692,13 +692,16 @@ const claudeUsageLimit = (message: string | undefined) =>
 
 // OpenCode types an empty balance as provider.quota too, but it answers
 // that with HTTP 402 and it never resets. Usage windows and budgets are 429.
+// It also reports inference service overload as a rate-limit error even when
+// the account still has quota. Keep explicit overloads out of quota holds.
 const isUsageLimit = (error: {
   readonly type: string;
   readonly status?: number | undefined;
   readonly message: string;
 }) =>
   (error.type === "provider.quota" && error.status !== 402) ||
-  error.type === "provider.rate-limit" ||
+  (error.type === "provider.rate-limit" &&
+    !/^the inference service is overloaded\b/i.test(error.message.trim())) ||
   claudeUsageLimit(error.message) !== undefined;
 
 const INTERRUPT_TIMEOUT = 10_000;
