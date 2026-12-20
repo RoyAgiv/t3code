@@ -3921,6 +3921,37 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     const failAll = Effect.fnUntraced(function* (message: string) {
       streamFailure = message;
       yield* Deferred.succeed(reconnected, undefined);
+      // The stream's terminal events are gone, but an owned server can still be executing turns.
+      // Stop those executions before failing their turns so a later Stop or session unload does not
+      // leave orphaned work running behind a failed row. External servers are stopped by the
+      // adapter scope finalizer, which already aborts their active sessions.
+      if (connection.processExit !== undefined) {
+        const activeSessions = [
+          ...new Set(
+            [...threads.values()].flatMap((state) =>
+              state.active === undefined ? [] : [state.sessionId],
+            ),
+          ),
+        ];
+        yield* Effect.forEach(
+          activeSessions,
+          (sessionId) =>
+            client.session.interrupt({ sessionID: Session.ID.make(sessionId) }).pipe(
+              Effect.timeout(ACTIVE_CHECK_TIMEOUT),
+              Effect.catchCause((cause) =>
+                Effect.logWarning(
+                  "Could not stop an OpenCode execution after the stream was lost.",
+                  {
+                    sessionId,
+                    errorTag: causeErrorTag(cause),
+                  },
+                ),
+              ),
+              Effect.ignore,
+            ),
+          { concurrency: 8, discard: true },
+        );
+      }
       for (const state of threads.values()) {
         const failure = makeProviderFailure({ message, class: "transport_error" });
         yield* finishTurn(state, { status: "failed", failure }, "broken");

@@ -2392,6 +2392,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           execStart(),
           { type: "runtime_exit", status: "success" },
           out("event.subscribe"),
+          ...interruptSeq(),
         ],
         {
           beforeResponse: (path) => {
@@ -2416,6 +2417,27 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect("stops the OpenCode execution of a turn failed by a lost event stream", () =>
+    Effect.gen(function* () {
+      const { thread, session } = yield* openResumed(
+        [
+          ...promptSeq(),
+          execStart(),
+          { type: "runtime_exit", status: "success" },
+          out("event.subscribe"),
+          ...req("session.active", undefined, { status: 403, body: {} }),
+          ...interruptSeq(),
+        ],
+        { processExit: Effect.never },
+      );
+      const turn = yield* thread.startTurn("hi");
+      const ended = yield* turn.awaitTerminal();
+      assert.equal(ended.status, "failed");
+      assert.include(ended.failure?.message ?? "", "could not reconnect");
+      assert.equal(session.providerSession.status, "error");
+    }),
+  );
+
   it.effect.each([
     { name: "external 503s", external: true, status: 503, tries: 5 },
     { name: "owned 401", external: false, status: 401, tries: 1 },
@@ -2430,6 +2452,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
             out("event.subscribe"),
             ...req("session.active", undefined, { status, body: { message: "Unavailable" } }),
           ]).flat(),
+          ...(external ? [] : interruptSeq()),
         ],
         {
           external,
