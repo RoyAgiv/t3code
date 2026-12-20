@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
+import { isEditableFocused } from "./lib/editableFocus";
 
-export interface ShortcutModifierState {
+interface ShortcutModifierState {
   metaKey: boolean;
   ctrlKey: boolean;
   altKey: boolean;
@@ -14,7 +15,7 @@ const EMPTY_SHORTCUT_MODIFIER_STATE: ShortcutModifierState = {
   shiftKey: false,
 };
 
-export function areShortcutModifierStatesEqual(
+function areShortcutModifierStatesEqual(
   left: ShortcutModifierState,
   right: ShortcutModifierState,
 ): boolean {
@@ -26,39 +27,106 @@ export function areShortcutModifierStatesEqual(
   );
 }
 
-export function useShortcutModifierState(): ShortcutModifierState {
-  const [state, setState] = useState(EMPTY_SHORTCUT_MODIFIER_STATE);
+function createShortcutModifierStore(ignoreEditable: boolean) {
+  let state = EMPTY_SHORTCUT_MODIFIER_STATE;
+  const listeners = new Set<() => void>();
+  let stopTracking: (() => void) | null = null;
+  const heldModifierCodes = new Map<string, keyof ShortcutModifierState>();
 
-  useEffect(() => {
-    const onKeyboardEvent = (event: KeyboardEvent) => {
-      setState((current) => shortcutModifierStateAfterKeyboardEvent(current, event));
-    };
-    // Dictation tools (Wispr Flow) paste with a synthetic ⌘V whose Meta keyup
-    // never reaches the page, so the tracked state stays "⌘ held" forever and
-    // the thread jump hints stick on screen. A paste is never jump intent, so
-    // treat it like a blur and reset. A physically held modifier re-registers
-    // on the next real key event.
-    const onResetEvent = () => {
-      setState((current) =>
-        areShortcutModifierStatesEqual(current, EMPTY_SHORTCUT_MODIFIER_STATE)
-          ? current
-          : EMPTY_SHORTCUT_MODIFIER_STATE,
-      );
-    };
+  const updateState = (next: ShortcutModifierState) => {
+    if (areShortcutModifierStatesEqual(state, next)) return;
+    if (ignoreEditable && next.shiftKey !== state.shiftKey) {
+      if (next.shiftKey) {
+        window.addEventListener("pointermove", onPointer, true);
+        window.addEventListener("pointerdown", onPointer, true);
+      } else {
+        stopTrackingPointer();
+      }
+    }
+    state = next;
+    for (const listener of listeners) listener();
+  };
+  // Dictation tools can omit Meta keyup after synthetic paste, leaving jump hints stuck.
+  const onResetEvent = () => {
+    heldModifierCodes.clear();
+    updateState(EMPTY_SHORTCUT_MODIFIER_STATE);
+  };
+  // A missed Shift release can leave immediate PR actions visible until the next key.
+  const onPointer = (event: PointerEvent) => {
+    if (!event.shiftKey) syncModifiers(event, null);
+  };
+  const stopTrackingPointer = () => {
+    window.removeEventListener("pointermove", onPointer, true);
+    window.removeEventListener("pointerdown", onPointer, true);
+  };
+  const onKeyboardEvent = (event: KeyboardEvent) => {
+    const modifier = normalizeModifierKey(event.key);
+    if (!modifier && heldModifierCodes.size === 0) return;
+    if (ignoreEditable && isEditableFocused(event.target)) return onResetEvent();
 
+    if (modifier) {
+      const code = event.code || modifier;
+      if (event.type === "keydown") heldModifierCodes.set(code, modifier);
+      else heldModifierCodes.delete(code);
+    }
+    syncModifiers(event, modifier);
+  };
+  const syncModifiers = (
+    event: KeyboardEvent | PointerEvent,
+    modifier: keyof ShortcutModifierState | null,
+  ) => {
+    // Releasing one Shift can report both up. Trust the physical keys for the
+    // modifier that changed, and use other flags only to clear missed releases.
+    const next = { ...EMPTY_SHORTCUT_MODIFIER_STATE };
+    for (const [code, held] of heldModifierCodes) {
+      if (held === modifier || event[held]) next[held] = true;
+      else heldModifierCodes.delete(code);
+    }
+    updateState(next);
+  };
+  const onFocus = (event: FocusEvent) => {
+    if (ignoreEditable && isEditableFocused(event.target)) onResetEvent();
+  };
+  const startTracking = () => {
+    window.addEventListener("focusin", onFocus);
     window.addEventListener("keydown", onKeyboardEvent, true);
     window.addEventListener("keyup", onKeyboardEvent, true);
     window.addEventListener("paste", onResetEvent, true);
     window.addEventListener("blur", onResetEvent);
     return () => {
+      window.removeEventListener("focusin", onFocus);
       window.removeEventListener("keydown", onKeyboardEvent, true);
       window.removeEventListener("keyup", onKeyboardEvent, true);
       window.removeEventListener("paste", onResetEvent, true);
       window.removeEventListener("blur", onResetEvent);
+      stopTrackingPointer();
+      heldModifierCodes.clear();
+      state = EMPTY_SHORTCUT_MODIFIER_STATE;
     };
-  }, []);
+  };
 
-  return state;
+  return {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      stopTracking ??= startTracking();
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size > 0) return;
+        stopTracking?.();
+        stopTracking = null;
+      };
+    },
+    getSnapshot: () => state,
+  };
+}
+
+/** Shared by every subscriber; read it from a snapshot to re-render only when a derived value changes. */
+export const shortcutModifierStore = createShortcutModifierStore(false);
+const editableIgnoringShortcutModifierStore = createShortcutModifierStore(true);
+
+export function useShortcutModifierState(ignoreEditable = false): ShortcutModifierState {
+  const store = ignoreEditable ? editableIgnoringShortcutModifierStore : shortcutModifierStore;
+  return useSyncExternalStore(store.subscribe, store.getSnapshot);
 }
 
 function normalizeModifierKey(key: string): keyof ShortcutModifierState | null {
@@ -77,33 +145,4 @@ function normalizeModifierKey(key: string): keyof ShortcutModifierState | null {
     default:
       return null;
   }
-}
-
-export function shortcutModifierStateAfterKeyboardEvent(
-  currentState: ShortcutModifierState,
-  event: KeyboardEvent,
-): ShortcutModifierState {
-  const normalizedModifierKey = normalizeModifierKey(event.key);
-  let nextState: ShortcutModifierState;
-  if (normalizedModifierKey) {
-    nextState = {
-      ...currentState,
-      [normalizedModifierKey]: event.type === "keydown",
-    };
-  } else {
-    // Flags on non-modifier keys may only clear a bit, never set one. After a
-    // dictation tool's synthetic ⌘V (Wispr Flow), the browser can keep
-    // reporting metaKey=true on real key events (Enter to submit) until the
-    // user physically taps ⌘. Trusting that flag would mark ⌘ as held and
-    // stick the thread jump hints. Setting a bit requires a real modifier
-    // keydown, handled above.
-    nextState = {
-      metaKey: currentState.metaKey && event.metaKey,
-      ctrlKey: currentState.ctrlKey && event.ctrlKey,
-      altKey: currentState.altKey && event.altKey,
-      shiftKey: currentState.shiftKey && event.shiftKey,
-    };
-  }
-
-  return areShortcutModifierStatesEqual(currentState, nextState) ? currentState : nextState;
 }

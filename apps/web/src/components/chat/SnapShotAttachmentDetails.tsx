@@ -1,75 +1,26 @@
 import type { SnapShotSource } from "@t3tools/contracts";
-import { ImageIcon, TextIcon } from "lucide-react";
-import { Suspense, use, useMemo, type CSSProperties } from "react";
+import { useMessages, T, useGT } from "gt-react";
+import { CheckIcon, CopyIcon, ImageIcon, TextIcon } from "lucide-react";
+import { Suspense, useRef, useState } from "react";
 
-import { useTheme } from "../../hooks/useTheme";
-import { resolveDiffThemeName } from "../../lib/diffRendering";
-import { getSyntaxHighlighterPromise } from "../../lib/syntaxHighlighting";
+import { useRenderedAppearance } from "../../hooks/useTheme";
 import { cn } from "../../lib/utils";
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import {
+  ANCHORED_COPY_TOAST_TIMEOUT_MS,
+  showAnchoredCopyErrorToast,
+} from "../ui/anchoredCopyToast";
+import { HighlightedTokens } from "./HighlightedTokens";
 
 export const SNAP_SHOT_ATTACHMENT_FRAME_CLASS =
   "relative h-28 w-52 max-w-full overflow-hidden rounded-lg border border-border/80";
 
-export interface SnapShotAccessibilityDetails {
+interface SnapShotAccessibilityDetails {
   content: string;
   format: "json" | "text";
-}
-
-interface SyntaxToken {
-  readonly content: string;
-  readonly offset: number;
-  readonly color?: string;
-  readonly fontStyle?: number;
-}
-
-function syntaxTokenStyle(token: SyntaxToken): CSSProperties {
-  const fontStyle = token.fontStyle ?? 0;
-  return {
-    ...(token.color ? { color: token.color } : {}),
-    ...(fontStyle & 1 ? { fontStyle: "italic" } : {}),
-    ...(fontStyle & 2 ? { fontWeight: 700 } : {}),
-    ...(fontStyle & 4 ? { textDecoration: "underline" } : {}),
-  };
-}
-
-function HighlightedAccessibilityJson({
-  content,
-  theme,
-}: {
-  content: string;
-  theme: "light" | "dark";
-}) {
-  const highlighter = use(getSyntaxHighlighterPromise("json"));
-  const lines = useMemo(
-    () =>
-      highlighter.codeToTokens(content, {
-        lang: "json",
-        theme: resolveDiffThemeName(theme),
-      }).tokens,
-    [content, highlighter, theme],
-  );
-
-  let lineOffset = 0;
-  return lines.map((line) => {
-    const lineContent = line.map((token) => token.content).join("");
-    const lineKey = `${lineOffset}:${lineContent}`;
-    const hasNextLine = lineOffset + lineContent.length < content.length;
-    lineOffset += lineContent.length + 1;
-    return (
-      <span key={lineKey}>
-        {line.map((token) => (
-          <span key={`${token.offset}:${token.content}`} style={syntaxTokenStyle(token)}>
-            {token.content}
-          </span>
-        ))}
-        {hasNextLine ? "\n" : null}
-      </span>
-    );
-  });
 }
 
 export function SnapShotAccessibilityData({
@@ -79,12 +30,12 @@ export function SnapShotAccessibilityData({
   details: SnapShotAccessibilityDetails;
   className?: string;
 }) {
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useRenderedAppearance();
   const content =
     details.format === "json" ? (
       <RenderErrorBoundary fallback={details.content}>
         <Suspense fallback={details.content}>
-          <HighlightedAccessibilityJson content={details.content} theme={resolvedTheme} />
+          <HighlightedTokens code={details.content} language="json" theme={resolvedTheme} />
         </Suspense>
       </RenderErrorBoundary>
     ) : (
@@ -121,23 +72,83 @@ export function snapShotAccessibilityDetails(
   return text ? { content: text, format: "text" } : undefined;
 }
 
-export function snapShotIncludesAccessibility(source: SnapShotSource): boolean {
+function snapShotIncludesAccessibility(source: SnapShotSource): boolean {
   return Boolean(source.accessibility || source.accessibleText?.trim());
+}
+
+export function SnapShotCopyButton({
+  onCopy,
+  expanded = false,
+  side = "top",
+}: {
+  onCopy: () => Promise<void>;
+  expanded?: boolean;
+  side?: "top" | "right" | "bottom" | "left";
+}) {
+  const m = useMessages();
+  const gt = useGT();
+  const ref = useRef<HTMLButtonElement>(null);
+  const [copied, setCopied] = useState(false);
+
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            ref={ref}
+            aria-label={copied ? gt`Copied` : gt`Copy snapshot`}
+            disabled={copied}
+            onClick={(event) => {
+              event.stopPropagation();
+              void onCopy().then(
+                () => {
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), ANCHORED_COPY_TOAST_TIMEOUT_MS);
+                },
+                (error: unknown) =>
+                  showAnchoredCopyErrorToast(
+                    ref,
+                    error instanceof Error ? error : new Error(String(error)),
+                    m,
+                  ),
+              );
+            }}
+            size={expanded ? "icon" : "xs"}
+            variant={expanded ? "media-action" : "ghost-muted"}
+          />
+        }
+      >
+        {copied ? (
+          <CheckIcon className={expanded ? undefined : "size-3 text-primary"} aria-hidden="true" />
+        ) : (
+          <CopyIcon className={expanded ? undefined : "size-3"} aria-hidden="true" />
+        )}
+      </TooltipTrigger>
+      <TooltipPopup side={side}>
+        <T>Copy snapshot</T>
+      </TooltipPopup>
+    </Tooltip>
+  );
 }
 
 export function SnapShotContentsButton({
   source,
   className,
+  expanded = false,
   side = "top",
+  onCopySnapshot,
 }: {
   source: SnapShotSource;
   className?: string;
+  expanded?: boolean;
   side?: "top" | "right" | "bottom" | "left";
+  onCopySnapshot?: (() => Promise<void>) | undefined;
 }) {
+  const gt = useGT();
   const includesAccessibility = snapShotIncludesAccessibility(source);
   const ContentsIcon = includesAccessibility ? TextIcon : ImageIcon;
   const accessibilityDetails = snapShotAccessibilityDetails(source);
-  const tooltip = includesAccessibility ? "Accessibility data" : "No accessibility data";
+  const tooltip = includesAccessibility ? gt`Accessibility data` : gt`No accessibility data`;
 
   return (
     <Popover>
@@ -148,42 +159,48 @@ export function SnapShotContentsButton({
               render={
                 <Button
                   aria-label={
-                    includesAccessibility ? "View accessibility data" : "No accessibility data"
+                    includesAccessibility ? gt`View accessibility data` : gt`No accessibility data`
                   }
-                  className={cn("[--control-icon-color:currentColor]", className)}
+                  className={className}
                   onClick={(event) => event.stopPropagation()}
-                  size="icon-micro"
-                  variant="ghost-muted"
+                  size={expanded ? "icon" : "icon-micro"}
+                  variant={expanded ? "media-action" : "overlay"}
                 />
               }
             />
           }
         >
-          <ContentsIcon className="size-3" aria-hidden="true" />
+          <ContentsIcon className={expanded ? undefined : "size-3"} aria-hidden="true" />
         </TooltipTrigger>
         <TooltipPopup side={side}>{tooltip}</TooltipPopup>
       </Tooltip>
-      <PopoverPopup
-        side={side}
-        align="center"
-        className="w-[min(24rem,calc(100vw-2rem))]"
-        viewportClassName="max-h-[min(28rem,70vh)]"
-      >
-        <div className="space-y-2">
-          <PopoverTitle className="text-sm leading-5">Accessibility data</PopoverTitle>
+      <PopoverPopup side={side} align="center" width="md">
+        <div className="max-h-[min(28rem,70vh)] space-y-2 overflow-y-auto">
+          <div className="flex items-center justify-between gap-2">
+            <PopoverTitle>
+              <T>Accessibility data</T>
+            </PopoverTitle>
+            {onCopySnapshot && (
+              <div className="-my-1.5">
+                <SnapShotCopyButton onCopy={onCopySnapshot} side={side} />
+              </div>
+            )}
+          </div>
           {accessibilityDetails ? (
             <SnapShotAccessibilityData
               details={accessibilityDetails}
-              className="max-h-64 rounded-md border border-border/70 bg-muted/45 p-2.5 text-[11px] leading-4"
+              className="max-h-64 rounded-md border border-border/70 bg-muted/45 p-2.5 text-2xs leading-4"
             />
           ) : includesAccessibility ? (
             <div className="rounded-md border border-border/70 bg-muted/45 p-2.5 text-muted-foreground text-xs leading-4">
-              Structured accessibility elements were included, but they have no readable names or
-              values.
+              <T>
+                Structured accessibility elements were included, but they have no readable names or
+                values.
+              </T>
             </div>
           ) : (
             <div className="rounded-md border border-border/70 bg-muted/45 p-2.5 text-muted-foreground text-xs leading-4">
-              The app or capture backend did not provide verified accessibility data.
+              <T>The app or capture backend did not provide verified accessibility data.</T>
             </div>
           )}
         </div>
@@ -194,11 +211,14 @@ export function SnapShotContentsButton({
 
 export function SnapShotAttachmentDetails({
   source,
+  onCopySnapshot,
   className,
 }: {
   source: SnapShotSource;
+  onCopySnapshot?: (() => Promise<void>) | undefined;
   className?: string;
 }) {
+  const gt = useGT();
   return (
     <div
       className={cn(
@@ -209,20 +229,21 @@ export function SnapShotAttachmentDetails({
       {source.appIconDataUrl ? (
         <img src={source.appIconDataUrl} alt="" className="size-7 shrink-0 rounded-md" />
       ) : (
-        <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/20 text-[10px] font-medium text-white uppercase">
+        <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/20 text-3xs font-medium text-white uppercase">
           {source.appName.slice(0, 1)}
         </div>
       )}
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium leading-3.5 text-white">
+        <div className="flex min-w-0 items-center gap-1.5 text-2xs font-medium leading-3.5 text-white">
           <span className="truncate">{source.appName}</span>
           <SnapShotContentsButton
             source={source}
-            className="pointer-events-auto text-white/60 hover:bg-white/10 hover:text-white focus-visible:ring-white/70"
+            className="pointer-events-auto"
+            onCopySnapshot={onCopySnapshot}
           />
         </div>
-        <div className="truncate text-[9px] leading-3.5 text-white/70">
-          {source.windowTitle || "Captured window"}
+        <div className="truncate text-3xs leading-3.5 text-white/70">
+          {source.windowTitle || gt`Captured window`}
         </div>
       </div>
     </div>

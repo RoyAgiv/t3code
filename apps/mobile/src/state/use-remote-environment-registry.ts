@@ -1,33 +1,88 @@
+import * as Dialog from "../components/ui/Dialog";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
+import { Discovery } from "@t3tools/client-runtime/relay";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom } from "effect/unstable/reactivity";
-import { useCallback, useMemo } from "react";
-import { Alert } from "react-native";
+import { getMessages, useMessages, msg, type Msg, type M } from "gt-react-native";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+
+import { hasCloudPublicConfig } from "../features/cloud/publicConfig";
 
 import { useConnectionController } from "../features/connection/useConnectionController";
+import { useRetryEnvironment } from "../features/connection/useRetryEnvironment";
 import { environmentPresentations } from "./presentation";
-import { useWorkspaceState } from "../state/workspace";
+import { useWorkspaceConnectionState, useWorkspaceEnvironments } from "./workspace";
 import type { SavedRemoteConnection } from "../lib/connection";
 import { appAtomRegistry } from "./atom-registry";
 import type { ConnectedEnvironmentSummary, EnvironmentRuntimeState } from "./remote-runtime-types";
 import { environmentSession } from "./session";
 import { environmentCatalog } from "../connection/catalog";
-import { createRemoteEnvironmentProjectionAtoms } from "./remote-environment-projections";
+import {
+  createRemoteEnvironmentProjectionAtoms,
+  createSavedEnvironmentLabelsAtom,
+} from "./remote-environment-projections";
 import { serverEnvironment } from "./server";
+import { relayEnvironmentDiscovery } from "./relay";
+import { connectPairingUrl as connectPairingUrlCommand } from "../connection/onboarding";
+import { openAccount as openAccountSheet } from "../features/layout/account-presentation";
+
+const RELAY_REMOVAL_ACCOUNT_NOTE: Record<Discovery.RelayEnvironmentRegistration, string | Msg> = {
+  registered: msg`It stays on your ${{ connect: "T3 Connect" }} account and keeps its host space. Deregister it under ${{ account: "T3 Account" }} → ${{ connect: "T3 Connect" }} to free it.`,
+  unregistered: msg`It's no longer on your ${{ connect: "T3 Connect" }} account.`,
+  unknown: msg`This doesn't change your ${{ connect: "T3 Connect" }} account. To deregister it there, use ${{ account: "T3 Account" }} → ${{ connect: "T3 Connect" }}.`,
+};
 
 const connectionPairingUrlAtom = Atom.make("").pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:connection-pairing-url"),
 );
 
-const pendingConnectionErrorAtom = Atom.make<string | null>(null).pipe(
+type PendingConnectionError = string | { readonly resolve: (m: M) => string } | null;
+const pendingConnectionErrorAtom = Atom.make<PendingConnectionError>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:pending-connection-error"),
 );
 
-export function setPendingConnectionError(message: string | null): void {
+export function setPendingConnectionError(message: PendingConnectionError): void {
   appAtomRegistry.set(pendingConnectionErrorAtom, message);
+}
+
+export interface PairingOutcome {
+  readonly ok: boolean;
+  /** Shown beside the pairing form; null when the failure got its own dialog. */
+  readonly error: string | null;
+}
+
+/** Pairs with the environment behind a pairing link and saves it. */
+export async function pairEnvironment(
+  pairingUrl: string,
+  expectedEnvironmentId?: EnvironmentId,
+): Promise<PairingOutcome> {
+  const m = await getMessages();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    connectPairingUrlCommand,
+    { pairingUrl, ...(expectedEnvironmentId === undefined ? {} : { expectedEnvironmentId }) },
+    { reportFailure: false },
+  );
+  if (AsyncResult.isSuccess(result)) {
+    appAtomRegistry.set(connectionPairingUrlAtom, "");
+    return { ok: true, error: null };
+  }
+  const error = Cause.squash(result.cause);
+  const message = errorDisplayMessage(error, m) ?? m(msg("Failed to pair with the environment."));
+  if (
+    error !== null &&
+    typeof error === "object" &&
+    "reason" in error &&
+    error.reason === "unsupported"
+  ) {
+    Dialog.alert(m(msg("Client not supported")), message);
+    return { ok: false, error: null };
+  }
+  return { ok: false, error: message };
 }
 
 const remoteEnvironmentProjections = createRemoteEnvironmentProjectionAtoms({
@@ -35,6 +90,14 @@ const remoteEnvironmentProjections = createRemoteEnvironmentProjectionAtoms({
   preparedConnectionAtom: environmentSession.preparedConnectionValueAtom,
   serverConfigAtom: serverEnvironment.configValueAtom,
 });
+
+export const environmentConnectedAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make(
+    (get) =>
+      get(remoteEnvironmentProjections.runtimeStateAtom(environmentId))?.connectionState ===
+      "connected",
+  ).pipe(Atom.withLabel(`mobile:environment-connected:${environmentId}`)),
+);
 
 const EMPTY_SAVED_CONNECTION_ATOM = Atom.make<SavedRemoteConnection | null>(null).pipe(
   Atom.withLabel("mobile:saved-connection:empty"),
@@ -44,10 +107,18 @@ const EMPTY_RUNTIME_STATE_ATOM = Atom.make<EnvironmentRuntimeState | null>(null)
   Atom.withLabel("mobile:environment-runtime-state:empty"),
 );
 
-const savedConnectionsByIdAtom = Atom.make((get) => {
-  const presentationById = get(environmentPresentations.presentationsAtom);
+export const savedEnvironmentLabelsAtom = createSavedEnvironmentLabelsAtom(
+  environmentCatalog.catalogValueAtom,
+);
+
+export function useSavedEnvironmentLabels(): ReadonlyMap<EnvironmentId, string> {
+  return useAtomValue(savedEnvironmentLabelsAtom);
+}
+
+export const savedConnectionsByIdAtom = Atom.make((get) => {
+  const catalog = get(environmentCatalog.catalogValueAtom);
   return Object.fromEntries(
-    [...presentationById.keys()].flatMap((environmentId) => {
+    [...catalog.entries.keys()].flatMap((environmentId) => {
       const connection = get(remoteEnvironmentProjections.savedConnectionAtom(environmentId));
       return connection === null ? [] : [[environmentId, connection]];
     }),
@@ -85,121 +156,98 @@ export function useRemoteEnvironmentRuntime(
 }
 
 export function useRemoteConnectionStatus() {
-  const workspace = useWorkspaceState();
-  const pendingConnectionError = useAtomValue(pendingConnectionErrorAtom);
-  const connectedEnvironments = useMemo<ReadonlyArray<ConnectedEnvironmentSummary>>(
-    () =>
-      workspace.environments.map((environment) => ({
-        environmentId: environment.environmentId,
-        environmentLabel: environment.environmentLabel,
-        displayUrl: environment.displayUrl,
-        isRelayManaged: environment.isRelayManaged,
-        isEnabled: environment.isEnabled,
-        connectionState: environment.connectionState,
-        connectionError: environment.connectionError,
-        connectionErrorTraceId: environment.connectionErrorTraceId,
-      })),
-    [workspace.environments],
-  );
+  const state = useWorkspaceConnectionState();
+  const connectedEnvironments: ReadonlyArray<ConnectedEnvironmentSummary> =
+    useWorkspaceEnvironments();
+  const pending = useAtomValue(pendingConnectionErrorAtom);
+  const m = useMessages();
+  const pendingConnectionError = typeof pending === "string" ? pending : pending?.resolve(m);
 
   return {
     connectedEnvironments,
-    connectionState: workspace.state.connectionState,
-    connectionError: pendingConnectionError ?? workspace.state.connectionError,
+    connectionState: state.connectionState,
+    connectionError: pendingConnectionError ?? state.connectionError,
   };
 }
 
 export function useRemoteConnections() {
+  const m = useMessages();
   const controller = useConnectionController();
   const connectionPairingUrl = useAtomValue(connectionPairingUrlAtom);
-  const pendingConnectionError = useAtomValue(pendingConnectionErrorAtom);
   const { connectedEnvironments, connectionError, connectionState } = useRemoteConnectionStatus();
 
-  const onChangeConnectionPairingUrl = useCallback((pairingUrl: string) => {
+  const onChangeConnectionPairingUrl = (pairingUrl: string) => {
     appAtomRegistry.set(connectionPairingUrlAtom, pairingUrl);
-  }, []);
+  };
 
-  const onConnectPress = useCallback(
-    async (pairingUrl?: string) => {
-      const nextPairingUrl = pairingUrl ?? connectionPairingUrl;
-      setPendingConnectionError(null);
-      const result = await controller.connectPairingUrl(nextPairingUrl);
-      if (AsyncResult.isFailure(result)) {
-        const error = Cause.squash(result.cause);
-        const message =
-          error instanceof Error ? error.message : "Failed to pair with the environment.";
-        if (
-          error !== null &&
-          typeof error === "object" &&
-          "reason" in error &&
-          error.reason === "unsupported"
-        ) {
-          Alert.alert("Client not supported", message);
-        } else {
-          setPendingConnectionError(message);
-        }
-      } else {
-        appAtomRegistry.set(connectionPairingUrlAtom, "");
-      }
-      return result;
-    },
-    [connectionPairingUrl, controller],
-  );
+  const onConnectPress = (pairingUrl?: string, expectedEnvironmentId?: EnvironmentId) =>
+    pairEnvironment(pairingUrl ?? connectionPairingUrl, expectedEnvironmentId);
 
-  const onReconnectEnvironment = useCallback(
-    (environmentId: EnvironmentId) => controller.retryEnvironment(environmentId),
-    [controller],
-  );
-  const onSetEnvironmentEnabled = useCallback(
-    (environmentId: EnvironmentId, enabled: boolean) =>
-      controller.setEnvironmentEnabled(environmentId, enabled),
-    [controller],
-  );
-  const onUpdateEnvironment = useCallback(
-    (
-      environmentId: EnvironmentId,
-      updates: { readonly label: string; readonly displayUrl: string },
-    ) => controller.updateEnvironment(environmentId, updates),
-    [controller],
-  );
+  const onReconnectEnvironment = useRetryEnvironment();
+  const onSetEnvironmentEnabled = (environmentId: EnvironmentId, enabled: boolean) =>
+    controller.setEnvironmentEnabled(environmentId, enabled);
+  const onSetEnvironmentPinned = (environmentId: EnvironmentId, pinned: boolean) =>
+    controller.setEnvironmentPinned(environmentId, pinned);
+  const onUpdateEnvironment = (
+    environmentId: EnvironmentId,
+    updates: { readonly displayUrl: string },
+  ) => controller.updateEnvironment(environmentId, updates);
 
-  const onRemoveEnvironmentPress = useCallback(
-    (environmentId: EnvironmentId) => {
-      const environment = connectedEnvironments.find(
-        (candidate) => candidate.environmentId === environmentId,
+  const onRemoveEnvironmentPress = (environmentId: EnvironmentId) => {
+    const environment = connectedEnvironments.find(
+      (candidate) => candidate.environmentId === environmentId,
+    );
+    if (!environment) {
+      return;
+    }
+    const remove = {
+      text: m(msg("Remove")),
+      style: "destructive",
+      onPress: () => {
+        void controller.removeEnvironment(environmentId);
+      },
+    } as const;
+    if (environment.isRelayManaged) {
+      const registration = Discovery.relayEnvironmentRegistration(
+        appAtomRegistry.get(relayEnvironmentDiscovery.stateValueAtom),
+        environmentId,
       );
-      if (!environment) {
-        return;
-      }
-      Alert.alert(
-        "Remove from this device?",
-        `Forget ${environment.environmentLabel} and its cached threads on this device. Switch it off instead to keep it saved.`,
-        [
-          { text: "Cancel", style: "cancel" },
-          {
-            text: "Remove",
-            style: "destructive",
-            onPress: () => {
-              void controller.removeEnvironment(environmentId);
-            },
-          },
-        ],
+      const openAccount = {
+        text: m(msg`Open ${{ account: "T3 Account" }}`),
+        onPress: openAccountSheet,
+      };
+      const cancel = { text: m(msg("Cancel")), style: "cancel" } as const;
+      Dialog.alert(
+        m(msg("Remove from this device?")),
+        `${m(
+          msg`Forget ${{ name: environment.environmentLabel }} and its cached threads on this device.`,
+        )}\n\n${m(RELAY_REMOVAL_ACCOUNT_NOTE[registration])}`,
+        registration === "unregistered" || !hasCloudPublicConfig()
+          ? [cancel, remove]
+          : [cancel, openAccount, remove],
       );
-    },
-    [connectedEnvironments, controller],
-  );
+      return;
+    }
+    Dialog.alert(
+      m(msg("Remove from this device?")),
+      m(
+        msg`Forget ${{ name: environment.environmentLabel }} and its cached threads on this device. Switch it off instead to keep it saved.`,
+      ),
+      [{ text: m(msg("Cancel")), style: "cancel" }, remove],
+    );
+  };
 
   return {
     connectionPairingUrl,
     connectionState,
     connectionError,
-    pairingConnectionError: pendingConnectionError,
     connectedEnvironments,
     connectedEnvironmentCount: connectedEnvironments.length,
     onChangeConnectionPairingUrl,
     onConnectPress,
     onReconnectEnvironment,
     onSetEnvironmentEnabled,
+    onSetEnvironmentPinned,
     onUpdateEnvironment,
     onRemoveEnvironmentPress,
   };

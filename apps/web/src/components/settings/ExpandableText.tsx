@@ -1,26 +1,27 @@
+import { useGT } from "gt-react";
+
 import { InlineButton } from "../ui/button";
 import { useId, useState } from "react";
 
 import { cn } from "../../lib/utils";
 
-/**
- * Long error text clamped to a few lines with a toggle to reveal the rest.
- * Short single-line text renders as-is without the toggle.
- */
 export function ExpandableText({
   text,
+  collapsedText = text,
   className,
   collapsedClassName = "line-clamp-3",
-  expandLabel = "Show full error",
+  expandLabel,
 }: {
   text: string;
+  collapsedText?: string;
   className?: string;
   collapsedClassName?: string;
   expandLabel?: string;
 }) {
+  const gt = useGT();
   const textId = useId();
   const [expanded, setExpanded] = useState(false);
-  const canExpand = text.length > 180 || text.includes("\n");
+  const canExpand = collapsedText !== text || text.length > 180 || text.includes("\n");
 
   return (
     <div className={cn("min-w-0", className)}>
@@ -31,16 +32,17 @@ export function ExpandableText({
           !expanded && canExpand ? collapsedClassName : null,
         )}
       >
-        {text}
+        {expanded ? text : collapsedText}
       </div>
       {canExpand ? (
         <InlineButton
           aria-expanded={expanded}
           aria-controls={textId}
-          className="mt-1 text-[11px] font-medium text-foreground/70 underline-offset-2 hover:text-foreground hover:underline"
+          tone="muted"
+          className="mt-1"
           onClick={() => setExpanded((value) => !value)}
         >
-          {expanded ? "Show less" : expandLabel}
+          {expanded ? gt`Show less` : (expandLabel ?? gt`Show full error`)}
         </InlineButton>
       ) : null}
     </div>

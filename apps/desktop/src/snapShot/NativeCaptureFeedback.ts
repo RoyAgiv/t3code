@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Short-lived native helper with private stdio, no shell.
-// @effect-diagnostics globalTimers:off -- Deadlines bound a native child/overlay; progress is receipt-driven.
+// oxlint-disable effecttsgo/node-builtin-import -- Short-lived native helper with private stdio, no shell.
+// oxlint-disable effecttsgo/global-timers -- Deadlines bound a native child/overlay; progress is receipt-driven.
 import * as NodeChildProcess from "node:child_process";
 import * as Schema from "effect/Schema";
 import type { LinuxCaptureFeedback, LinuxWindowMetadata } from "./LinuxSnapShot.ts";
@@ -40,7 +40,6 @@ export async function startNativeCaptureFeedback(
     ready.resolve(undefined);
     landed.resolve();
     child.stdin.end('{"command":"close"}\n');
-    // Kill only our own child if the compositor fails to acknowledge cancellation.
     killTimer = setTimeout(() => child.kill(), 1000);
     killTimer.unref();
   };

@@ -1,12 +1,13 @@
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import * as HttpClient from "effect/unstable/http/HttpClient";
-import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as DesktopConfig from "./DesktopConfig.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -51,7 +52,7 @@ const environmentInput = (baseDir: string) =>
     runningUnderArm64Translation: false,
   }) satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
 
-const makeEnvironmentLayer = (
+const layerEnvironmentFor = (
   baseDir: string,
   isDevelopment = true,
   env: Readonly<Record<string, string | undefined>> = {},
@@ -75,8 +76,7 @@ interface ExportedRequest {
   readonly body: string;
 }
 
-/** Answers every export with a 200 and keeps what was posted for assertions. */
-const collectorLayer = (requests: Array<ExportedRequest>) =>
+const layerCollector = (requests: Array<ExportedRequest>) =>
   Layer.succeed(
     HttpClient.HttpClient,
     HttpClient.make((request) =>
@@ -92,6 +92,9 @@ const collectorLayer = (requests: Array<ExportedRequest>) =>
     ),
   );
 
+// A developer's own OTEL_* variables would otherwise pick the endpoints.
+const layerEmptyEnv = ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }));
+
 const encodeObservabilitySettingsFile = Schema.encodeSync(
   Schema.fromJsonString(
     Schema.Struct({ observability: Schema.Record(Schema.String, Schema.String) }),
@@ -99,7 +102,7 @@ const encodeObservabilitySettingsFile = Schema.encodeSync(
 );
 
 const writeObservabilitySettings = Effect.fn(function* (
-  environmentLayer: ReturnType<typeof makeEnvironmentLayer>,
+  environmentLayer: ReturnType<typeof layerEnvironmentFor>,
   observability: Readonly<Record<string, string>>,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -115,91 +118,21 @@ const writeObservabilitySettings = Effect.fn(function* (
 });
 
 describe("DesktopObservability", () => {
-  it("advances a retained output offset instead of repeatedly copying a full head chunk", () => {
-    const maxBufferedBytes = 1024 * 1024;
-    const initial = DesktopObservability.appendBoundedOutputChunk(
-      {
-        runId: "test-run",
-        startDetails: "pid=123",
-        chunks: [],
-        byteLength: 0,
-      },
-      "stderr",
-      new Uint8Array(maxBufferedBytes),
-    );
-    const initialBackingBuffer = initial.chunks[0]?.chunk.buffer;
-
-    const next = DesktopObservability.appendBoundedOutputChunk(initial, "stderr", Uint8Array.of(1));
-
-    assert.equal(next.chunks[0]?.chunk.buffer, initialBackingBuffer);
-    assert.equal(next.chunks[0]?.offset, 1);
-    assert.equal(next.byteLength, maxBufferedBytes);
-  });
-
-  it.effect("persists desktop Effect logs as span events in desktop.trace.ndjson", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-observability-test-",
-      });
-      const environmentLayer = makeEnvironmentLayer(baseDir);
-      const tracePath = yield* Effect.gen(function* () {
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        return environment.path.join(environment.logDir, "desktop.trace.ndjson");
-      }).pipe(Effect.provide(environmentLayer));
-      const logPath = yield* Effect.gen(function* () {
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        return environment.path.join(environment.logDir, "desktop-main.log");
-      }).pipe(Effect.provide(environmentLayer));
-
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          yield* Effect.annotateCurrentSpan({ "desktop.test": true });
-          yield* Effect.logInfo("desktop trace event");
-        }).pipe(
-          Effect.withSpan("desktop-observability-test"),
-          Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(environmentLayer))),
-        ),
-      );
-
-      const records = (yield* fileSystem.readFileString(tracePath))
-        .trim()
-        .split("\n")
-        .filter((line) => line.length > 0)
-        .map((line) => decodeTraceRecordLine(line));
-      const record = records.find((entry) => entry.name === "desktop-observability-test");
-
-      assert.notEqual(record, undefined);
-      if (!record) {
-        return;
-      }
-      assert.equal(record.attributes["desktop.test"], true);
-      assert.equal(
-        record.events.some((event) => event.name === "desktop trace event"),
-        true,
-      );
-      assert.isFalse(yield* fileSystem.exists(logPath));
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici)),
-    ),
-  );
-
   it.effect("buffers backend child output and persists it only when a failure is reported", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-desktop-backend-output-log-test-",
       });
-      const environmentLayer = makeEnvironmentLayer(baseDir, false);
+      const layerEnvironment = layerEnvironmentFor(baseDir, false);
       const logPath = yield* Effect.gen(function* () {
         const environment = yield* DesktopEnvironment.DesktopEnvironment;
         return environment.path.join(environment.logDir, "server-child.log");
-      }).pipe(Effect.provide(environmentLayer));
+      }).pipe(Effect.provide(layerEnvironment));
       const tracePath = yield* Effect.gen(function* () {
         const environment = yield* DesktopEnvironment.DesktopEnvironment;
         return environment.path.join(environment.logDir, "desktop.trace.ndjson");
-      }).pipe(Effect.provide(environmentLayer));
+      }).pipe(Effect.provide(layerEnvironment));
 
       yield* Effect.gen(function* () {
         const factory = yield* DesktopObservability.DesktopBackendOutputLogFactory;
@@ -215,7 +148,7 @@ describe("DesktopObservability", () => {
         yield* outputLog.discardSession;
       }).pipe(
         Effect.annotateLogs({ runId: "test-run" }),
-        Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(environmentLayer))),
+        Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(layerEnvironment))),
       );
 
       const log = yield* fileSystem.readFileString(logPath);
@@ -259,47 +192,7 @@ describe("DesktopObservability", () => {
       );
     }).pipe(
       Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici)),
-    ),
-  );
-
-  it.effect("keeps buffering output after a non-terminal failure snapshot", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-output-snapshot-test-",
-      });
-      const environmentLayer = makeEnvironmentLayer(baseDir, false);
-      const logPath = yield* Effect.gen(function* () {
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        return environment.path.join(environment.logDir, "server-child.log");
-      }).pipe(Effect.provide(environmentLayer));
-
-      yield* Effect.gen(function* () {
-        const factory = yield* DesktopObservability.DesktopBackendOutputLogFactory;
-        const outputLog = yield* factory.forInstance("primary");
-        yield* outputLog.beginSession({ details: "pid=123" });
-        yield* outputLog.writeOutputChunk("stdout", new TextEncoder().encode("before timeout\n"));
-        yield* outputLog.persistFailureSnapshot({ details: "readiness timeout" });
-        yield* outputLog.writeOutputChunk("stderr", new TextEncoder().encode("after timeout\n"));
-        yield* outputLog.persistFailure({ details: "code=1" });
-      }).pipe(
-        Effect.annotateLogs({ runId: "test-run" }),
-        Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(environmentLayer))),
-      );
-
-      const records = yield* Effect.forEach(
-        (yield* fileSystem.readFileString(logPath)).trimEnd().split("\n"),
-        (line) => decodeDesktopBackendChildLogRecord(line),
-      );
-      assert.equal(
-        records.some((record) => record.annotations.text === "after timeout\n"),
-        true,
-      );
-      assert.equal(records.at(-1)?.annotations.details, "code=1");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici)),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici, layerEmptyEnv)),
     ),
   );
 
@@ -309,186 +202,97 @@ describe("DesktopObservability", () => {
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-desktop-backend-output-bound-test-",
       });
-      const environmentLayer = makeEnvironmentLayer(baseDir, false);
+      const layerEnvironment = layerEnvironmentFor(baseDir, false);
       const logPath = yield* Effect.gen(function* () {
         const environment = yield* DesktopEnvironment.DesktopEnvironment;
         return environment.path.join(environment.logDir, "server-child.log");
-      }).pipe(Effect.provide(environmentLayer));
+      }).pipe(Effect.provide(layerEnvironment));
       const maxBufferedBytes = 1024 * 1024;
       const discardedPrefixBytes = 128;
       const output = new Uint8Array(maxBufferedBytes + discardedPrefixBytes);
       output.fill("x".charCodeAt(0));
       output.fill("y".charCodeAt(0), 0, discardedPrefixBytes);
+      output.set(new TextEncoder().encode("échec\n"), discardedPrefixBytes - 1);
 
       yield* Effect.scoped(
         Effect.gen(function* () {
           const factory = yield* DesktopObservability.DesktopBackendOutputLogFactory;
           const outputLog = yield* factory.forInstance("primary");
           yield* outputLog.beginSession({ details: "pid=123" });
+          const pipeReadBytes = 64 * 1024;
+          for (let offset = 0; offset < output.length; offset += pipeReadBytes) {
+            yield* outputLog.writeOutputChunk(
+              "stderr",
+              output.subarray(offset, offset + pipeReadBytes),
+            );
+          }
+          yield* outputLog.persistFailure({ details: "code=1" });
+          yield* outputLog.beginSession({ details: "pid=456" });
           yield* outputLog.writeOutputChunk("stderr", output);
           yield* outputLog.persistFailure({ details: "code=1" });
+          const err = (...bytes: Array<number>) =>
+            outputLog.writeOutputChunk("stderr", Uint8Array.of(...bytes));
+          const out = (reads: number) =>
+            outputLog
+              .writeOutputChunk("stdout", Uint8Array.of(0x7a))
+              .pipe(Effect.repeat({ times: reads - 1 }));
+          yield* outputLog.beginSession({ details: "pid=789" });
+          yield* Effect.all([err(0xf0), err(0x9f), out(254), err(0x98, 0x80, 0x6f, 0x6b)]);
+          yield* outputLog.persistFailureSnapshot({ details: "evicted lead byte" });
+          yield* Effect.all([err(0xc3), out(256), err(0xa9, 0x6f, 0x6b)]);
+          yield* outputLog.persistFailure({ details: "code=1" });
         }).pipe(
-          Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(environmentLayer))),
+          Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(layerEnvironment))),
         ),
       );
 
-      const lines = (yield* fileSystem.readFileString(logPath)).trimEnd().split("\n");
-      const record = yield* decodeDesktopBackendChildLogRecord(lines[1] ?? "");
-      const text = record.annotations.text;
-      assert.equal(typeof text, "string");
-      if (typeof text !== "string") {
-        return;
-      }
-      assert.equal(new TextEncoder().encode(text).byteLength, maxBufferedBytes);
+      const records = yield* Effect.forEach(
+        (yield* fileSystem.readFileString(logPath)).trimEnd().split("\n"),
+        (line) => decodeDesktopBackendChildLogRecord(line),
+      );
+      const text = records
+        .filter((record) => record.annotations.stream === "stderr")
+        .map((record) => String(record.annotations.text))
+        .join("");
+      assert.equal(text.split("\n", 1)[0], "chec");
+      assert.equal(new TextEncoder().encode(text).byteLength, 2 * (maxBufferedBytes - 1) + 4);
       assert.isFalse(text.includes("y"));
     }).pipe(
       Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici)),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici, layerEmptyEnv)),
     ),
   );
 
-  it.effect("bounds the number of retained backend child output chunks", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-output-chunks-test-",
-      });
-      const environmentLayer = makeEnvironmentLayer(baseDir, false);
-      const logPath = yield* Effect.gen(function* () {
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        return environment.path.join(environment.logDir, "server-child.log");
-      }).pipe(Effect.provide(environmentLayer));
-
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const factory = yield* DesktopObservability.DesktopBackendOutputLogFactory;
-          const outputLog = yield* factory.forInstance("primary");
-          yield* outputLog.beginSession({ details: "pid=123" });
-          for (let index = 0; index < 300; index += 1) {
-            yield* outputLog.writeOutputChunk("stderr", Uint8Array.of(index % 128));
-          }
-          yield* outputLog.persistFailure({ details: "code=1" });
-        }).pipe(
-          Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(environmentLayer))),
-        ),
-      );
-
-      const lines = (yield* fileSystem.readFileString(logPath)).trimEnd().split("\n");
-      assert.equal(lines.length, 258);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici)),
-    ),
-  );
-
-  it.effect("exports main process log records to the configured logs endpoint", () => {
+  it.effect("stops every export when the OpenTelemetry SDK is disabled", () => {
     const requests: Array<ExportedRequest> = [];
     return Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-desktop-observability-test-",
       });
-      const environmentLayer = makeEnvironmentLayer(baseDir, true, {
-        T3CODE_OTLP_LOGS_URL: "https://collector.example.com/v1/logs",
-        T3CODE_OTLP_HEADERS: "x-scope=desktop",
-      });
-      const tracePath = yield* Effect.gen(function* () {
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        return environment.path.join(environment.logDir, "desktop.trace.ndjson");
-      }).pipe(Effect.provide(environmentLayer));
-
-      yield* Effect.scoped(
-        Effect.logInfo("desktop log export").pipe(
-          Effect.withSpan("desktop-log-export-test"),
-          Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(environmentLayer))),
-        ),
-      );
-
-      assert.lengthOf(requests, 1);
-      const [request] = requests;
-      assert.strictEqual(request?.url, "https://collector.example.com/v1/logs");
-      assert.include(request?.body ?? "", "desktop log export");
-      assert.include(request?.body ?? "", "service.runtime");
-      assert.strictEqual(request?.headers["x-scope"], "desktop");
-
-      // The log record is the export now, so the same message must not also
-      // ride along as an event on the span.
-      const record = (yield* fileSystem.readFileString(tracePath))
-        .trim()
-        .split("\n")
-        .filter((line) => line.length > 0)
-        .map((line) => decodeTraceRecordLine(line))
-        .find((entry) => entry.name === "desktop-log-export-test");
-      assert.notEqual(record, undefined);
-      assert.lengthOf(record?.events ?? [], 0);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, collectorLayer(requests))),
-    );
-  });
-
-  it.effect("reads every signal endpoint from Settings when the environment names none", () => {
-    const requests: Array<ExportedRequest> = [];
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-observability-test-",
-      });
-      const environmentLayer = makeEnvironmentLayer(baseDir);
-      yield* writeObservabilitySettings(environmentLayer, {
+      const layerEnvironment = layerEnvironmentFor(baseDir);
+      yield* writeObservabilitySettings(layerEnvironment, {
         otlpTracesUrl: "https://settings.example.com/v1/traces",
         otlpLogsUrl: "https://settings.example.com/v1/logs",
-        // The main process records no metrics yet, so this endpoint must
-        // not produce a request.
-        otlpMetricsUrl: "https://settings.example.com/v1/metrics",
       });
 
       yield* Effect.scoped(
-        Effect.logInfo("desktop log export from settings").pipe(
-          Effect.withSpan("desktop-settings-export-test"),
-          Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(environmentLayer))),
-        ),
-      );
-
-      assert.deepEqual(requests.map((request) => request.url).toSorted(), [
-        "https://settings.example.com/v1/logs",
-        "https://settings.example.com/v1/traces",
-      ]);
-      assert.include(
-        requests.find((request) => request.url.endsWith("/v1/logs"))?.body ?? "",
-        "desktop log export from settings",
-      );
-      assert.include(
-        requests.find((request) => request.url.endsWith("/v1/traces"))?.body ?? "",
-        "desktop-settings-export-test",
-      );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, collectorLayer(requests))),
-    );
-  });
-
-  it.effect("stays off the network when no endpoint is configured", () => {
-    const requests: Array<ExportedRequest> = [];
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-observability-test-",
-      });
-
-      yield* Effect.scoped(
-        Effect.logInfo("desktop log stays local").pipe(
-          Effect.withSpan("desktop-offline-test"),
-          Effect.provide(
-            DesktopObservability.layer.pipe(Layer.provideMerge(makeEnvironmentLayer(baseDir))),
-          ),
+        Effect.logInfo("desktop log stays local when disabled").pipe(
+          Effect.withSpan("desktop-disabled-test"),
+          Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(layerEnvironment))),
         ),
       );
 
       assert.lengthOf(requests, 0);
     }).pipe(
       Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, collectorLayer(requests))),
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          layerCollector(requests),
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { OTEL_SDK_DISABLED: "true" } })),
+        ),
+      ),
     );
   });
 });

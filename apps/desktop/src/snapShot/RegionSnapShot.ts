@@ -1,5 +1,5 @@
-// @effect-diagnostics globalTimers:off -- Child-process deadlines run outside Effect fibers.
-// @effect-diagnostics nodeBuiltinImport:off -- This desktop-only helper owns a Node child process.
+// oxlint-disable effecttsgo/global-timers -- Child-process deadlines run outside Effect fibers.
+// oxlint-disable effecttsgo/node-builtin-import -- This desktop-only helper owns a Node child process.
 import * as NodeChildProcess from "node:child_process";
 
 import * as Electron from "electron";
@@ -55,10 +55,6 @@ export type RegionSnapShotProcess = {
   readonly close: () => void;
 };
 
-/**
- * One capture child. `warm` it ahead of time so the native module is loaded
- * before the shortcut fires; each child serves a single capture and exits.
- */
 export function startRegionSnapShotProcess(
   workerPath: string,
   fork: (workerPath: string) => RegionSnapShotChild = forkRegionSnapShotChild,
@@ -142,11 +138,15 @@ export function makeRegionSnapShotPool(
   let standby: RegionSnapShotProcess | undefined;
   let inFlight: RegionSnapShotProcess | undefined;
   let closed = false;
+  let keepWarm = true;
   const warm = () => {
-    if (closed || standby?.alive) return;
+    if (closed) return;
+    keepWarm = true;
+    if (standby?.alive) return;
     standby = start(workerPath);
   };
   const cool = () => {
+    keepWarm = false;
     standby?.close();
     standby = undefined;
   };
@@ -165,7 +165,7 @@ export function makeRegionSnapShotPool(
         return await current.capture(region);
       } finally {
         if (inFlight === current) inFlight = undefined;
-        warm();
+        if (keepWarm) warm();
       }
     },
     close: () => {
@@ -179,10 +179,9 @@ export function makeRegionSnapShotPool(
 export async function captureRegionWindowSnapshot(
   pool: Pick<RegionSnapShotPool, "capture">,
   active: ActiveWindow,
-  region: Electron.Rectangle,
   maxSize: Electron.Size,
 ): Promise<{ readonly source: RegionSnapShotSource; readonly png: Buffer }> {
-  const shot = await pool.capture(region);
+  const shot = await pool.capture(active.bounds);
   const scale = Math.min(maxSize.width / shot.width, maxSize.height / shot.height, 1);
   const png =
     scale < 1

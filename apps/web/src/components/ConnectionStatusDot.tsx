@@ -1,9 +1,9 @@
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 
-/** Canonical connection-phase → dot color mapping shared by every status dot. */
 export function connectionPhaseDotClassName(phase: EnvironmentConnectionPhase): string {
   switch (phase) {
     case "connected":
@@ -18,19 +18,20 @@ export function connectionPhaseDotClassName(phase: EnvironmentConnectionPhase): 
   }
 }
 
-/** Ping halo for transitional phases; null renders no ping. */
 export function connectionPhasePingClassName(phase: EnvironmentConnectionPhase): string | null {
   return phase === "connecting" || phase === "reconnecting" ? "bg-warning/60 duration-2000" : null;
 }
 
 type ConnectionStatusDotProps = {
   tooltipText?: string | null;
+  tooltipContent?: ReactNode;
   dotClassName: string;
   pingClassName?: string | null;
 };
 
 export function ConnectionStatusDot({
   tooltipText,
+  tooltipContent,
   dotClassName,
   pingClassName,
 }: ConnectionStatusDotProps) {
@@ -39,7 +40,7 @@ export function ConnectionStatusDot({
       {pingClassName ? (
         <span
           className={cn(
-            "absolute inline-flex h-full w-full animate-status-ping rounded-full",
+            "absolute inline-flex h-full w-full motion-safe:animate-status-ping rounded-full",
             pingClassName,
           )}
         />
@@ -60,18 +61,17 @@ export function ConnectionStatusDot({
     <button
       type="button"
       aria-label={tooltipText}
-      className="relative flex size-3 shrink-0 cursor-help items-center justify-center rounded-full outline-hidden"
+      className="relative flex size-3 shrink-0 cursor-help items-center justify-center rounded-full outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
       {dotContent}
     </button>
   );
 
   return (
-    <Tooltip>
-      <TooltipTrigger render={dot} />
-      <TooltipPopup side="top" className="max-w-80 whitespace-pre-wrap leading-tight">
-        {tooltipText}
-      </TooltipPopup>
-    </Tooltip>
+    <SharedTooltipTrigger
+      render={dot}
+      label={tooltipContent ?? tooltipText}
+      className="whitespace-pre-wrap"
+    />
   );
 }

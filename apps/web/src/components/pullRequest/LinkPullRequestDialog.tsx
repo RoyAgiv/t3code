@@ -1,19 +1,29 @@
-import { changeRequestUrlFor as changeRequestWebUrl } from "@t3tools/shared/changeRequestUrl";
-export { changeRequestUrlFor as changeRequestWebUrl } from "@t3tools/shared/changeRequestUrl";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentId, ProjectId, ScopedThreadRef } from "@t3tools/contracts";
 import {
-  pullRequestHostOf,
-  type ScopedThreadRef,
-  type SourceControlProviderKind,
-} from "@t3tools/contracts";
+  pullRequestLinkProject,
+  resolveLinkPullRequestInput,
+} from "@t3tools/client-runtime/pull-request-link-input";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { msg, T, useGT, useMessages, Var } from "gt-react";
+import { useRef, useState } from "react";
 
-import { parseChangeRequestUrl } from "~/lib/openPullRequestLink";
-import { parsePullRequestReference } from "~/pullRequestReference";
-import { useProjects, useThreadShell } from "~/state/entities";
+import { usePullRequestPreviewTarget } from "~/lib/openPullRequestLink";
+import { cn } from "~/lib/utils";
+import { useProjects } from "~/state/entities";
+import { linkedPullRequestDetailAtom } from "~/state/pullRequests";
+import { environmentThreadShells } from "~/state/threads";
+import { useDebouncedValue } from "~/state/queries";
+import { useEnvironmentQuery } from "~/state/query";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import { Atom } from "effect/unstable/reactivity";
+import { textDirection } from "~/textDirection";
+import { threadPopoutWindow } from "~/threadPopoutStore";
+import { registerChatOverlay } from "../chat/threadOverlayRetention";
+import { Atom } from "effect/reactivity";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -24,43 +34,51 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-import { Input } from "../ui/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
+import { MiddleTruncate } from "../ui/middle-truncate";
+import { resolvePullRequestState } from "./pullRequestPresentation";
+import { PullRequestGlyph } from "./pullRequestIcons";
 
-/**
- * Which thread has the link dialog open, set by whichever entry point asked (command palette,
- * pull-requests surface, detail panel) and rendered once by the chat view so the dialog outlives
- * a palette that closes the moment its command runs.
- */
+// Host in chat to survive command palette dismissal.
 const linkPullRequestDialogThreadAtom = Atom.make<ScopedThreadRef | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("pull-requests:link-dialog-thread"),
 );
 
+registerChatOverlay((shown) => {
+  const current = appAtomRegistry.get(linkPullRequestDialogThreadAtom);
+  if (current !== null && !shown(scopedThreadKey(current))) {
+    appAtomRegistry.set(linkPullRequestDialogThreadAtom, null);
+  }
+});
+
 export function openLinkPullRequestDialog(threadRef: ScopedThreadRef): void {
-  appAtomRegistry.set(linkPullRequestDialogThreadAtom, threadRef);
+  const current = appAtomRegistry.get(linkPullRequestDialogThreadAtom);
+  if (current !== null && scopedThreadKey(current) === scopedThreadKey(threadRef)) return;
+  appAtomRegistry.set(linkPullRequestDialogThreadAtom, { ...threadRef });
 }
 
 interface LinkPullRequestDialogProps {
   open: boolean;
   threadRef: ScopedThreadRef;
-  /** The thread's own project: bare numbers resolve against its repository. */
-  projectId: string | null;
   onOpenChange: (open: boolean) => void;
 }
 
-/** Mounted once per chat view; shows the dialog for whichever thread asked for it. */
 export function LinkPullRequestDialogHost() {
   const threadRef = useAtomValue(linkPullRequestDialogThreadAtom);
-  const thread = useThreadShell(threadRef);
   const linking = usePullRequestLinking(threadRef?.environmentId);
+  const view = useOwnerWindow();
   if (threadRef === null || linking.mode === "unsupported") return null;
+  // Every chat view hosts this dialog; only the window that shows the thread opens it.
+  if ((threadPopoutWindow(threadRef) ?? window) !== view) return null;
   return (
     <LinkPullRequestDialog
       open
       threadRef={threadRef}
-      projectId={thread?.projectId ?? null}
       onOpenChange={(open) => {
-        if (!open) appAtomRegistry.set(linkPullRequestDialogThreadAtom, null);
+        if (!open && appAtomRegistry.get(linkPullRequestDialogThreadAtom) === threadRef) {
+          appAtomRegistry.set(linkPullRequestDialogThreadAtom, null);
+        }
       }}
     />
   );
@@ -74,159 +92,171 @@ interface ResolvedLink {
 }
 
 /**
- * Which pull request an input names, or why it cannot. A URL carries its own host and
- * repository and may point at any repository on a host this environment has a project for; a
- * bare `#123` can only mean the thread's own repository.
+ * The pull request an input resolves to: its title, author and state once the host answers,
+ * and the bare host/repo #N line while it loads or when this environment can't read it.
  */
-export function resolveLinkPullRequestInput(input: {
-  readonly reference: string;
-  readonly project: {
-    readonly host: string;
-    readonly repository: string;
-    readonly webUrl: (number: number) => string | null;
-  } | null;
-  readonly hasProject: (reference: ResolvedLink) => boolean;
-}): { link: ResolvedLink } | { error: string } | null {
-  const parsed =
-    parseChangeRequestUrl(input.reference.trim()) !== null
-      ? input.reference.trim()
-      : parsePullRequestReference(input.reference);
-  if (parsed === null) return null;
-  const url = parseChangeRequestUrl(parsed);
-  if (url !== null) {
-    if (!input.hasProject({ ...url, url: parsed })) {
-      return { error: `No project in this environment can read ${url.host}/${url.repository}.` };
-    }
-    return {
-      link: { host: url.host, repository: url.repository, number: url.number, url: parsed },
-    };
-  }
-  const number = Number(parsed);
-  if (!Number.isSafeInteger(number) || number < 1) return null;
-  if (input.project === null) {
-    return { error: "Paste a full URL to link a pull request from another repository." };
-  }
-  const webUrl = input.project.webUrl(number);
-  const webReference = webUrl === null ? null : parseChangeRequestUrl(webUrl);
-  if (webUrl === null || webReference === null) {
-    return { error: "Paste a full URL; this project's host has no known pull request URL." };
-  }
-  return {
-    link: { ...webReference, url: webUrl },
-  };
+function LinkPullRequestPreview({
+  environmentId,
+  projectId,
+  link,
+}: {
+  environmentId: EnvironmentId;
+  projectId: ProjectId | undefined;
+  link: ResolvedLink;
+}) {
+  const messages = useMessages();
+  // Typing a URL resolves a new number per keystroke; only ask the host once it settles.
+  const settledUrl = useDebouncedValue(link.url, 300);
+  const target = usePullRequestPreviewTarget(environmentId, settledUrl, projectId);
+  const preview = useEnvironmentQuery(
+    target !== null && settledUrl === link.url ? linkedPullRequestDetailAtom(target) : null,
+  ).data;
+  const identity = (
+    <p className="flex min-w-0 items-baseline gap-1 text-muted-foreground text-xs">
+      <MiddleTruncate value={`${link.host}/${link.repository}`} />
+      <span className="shrink-0 tabular-nums">#{link.number}</span>
+    </p>
+  );
+  if (preview === null) return identity;
+  const state = resolvePullRequestState(
+    { state: preview.state, isDraft: preview.isDraft ?? false },
+    messages,
+  );
+  const author = preview.author?.login ?? "ghost";
+  return (
+    <div className="flex min-w-0 items-center gap-2.5 rounded-lg border px-3 py-2.5">
+      <state.Icon aria-hidden className={cn("size-4 shrink-0", state.toneClassName)} />
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <p className="truncate text-foreground text-sm" dir={textDirection(preview.title)}>
+          {preview.title}
+        </p>
+        {identity}
+        <p className="truncate text-muted-foreground text-xs">
+          <T>
+            <Var>{author}</Var> wants to merge into <Var>{preview.baseBranch}</Var>
+          </T>
+        </p>
+      </div>
+      <span className="shrink-0 text-muted-foreground text-xs">{state.label}</span>
+    </div>
+  );
 }
 
-function LinkPullRequestDialog({
-  open,
-  threadRef,
-  projectId,
-  onOpenChange,
-}: LinkPullRequestDialogProps) {
+function LinkPullRequestDialog({ open, threadRef, onOpenChange }: LinkPullRequestDialogProps) {
+  const gt = useGT();
+  const resolveMessage = useMessages();
   const inputRef = useRef<HTMLInputElement>(null);
+  const submittingRef = useRef(false);
   const [reference, setReference] = useState("");
   const [dirty, setDirty] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const projectId =
+    useAtomValue(environmentThreadShells.threadWorkspaceAtom(threadRef))?.projectId ?? null;
   const projects = useProjects();
-  const environmentProjects = useMemo(
-    () => projects.filter((project) => project.environmentId === threadRef.environmentId),
-    [projects, threadRef.environmentId],
+  const project = projects.find(
+    (project) => project.environmentId === threadRef.environmentId && project.id === projectId,
   );
-  const ownProject = useMemo(() => {
-    const project = environmentProjects.find((candidate) => candidate.id === projectId);
-    const identity = project?.repositoryIdentity;
-    if (!project || !identity) return null;
-    const repository =
-      identity.displayName ??
-      (identity.owner && identity.name ? `${identity.owner}/${identity.name}` : null);
-    if (repository === null) return null;
-    const kind = identity.provider as SourceControlProviderKind;
-    const host = pullRequestHostOf(identity, kind);
-    return {
-      host,
-      repository,
-      webUrl: (number: number) =>
-        kind === "forgejo" && identity.webUrl
-          ? `${identity.webUrl.replace(/\/+$/, "")}/pulls/${number}`
-          : changeRequestWebUrl(kind, host, repository, number, identity.locator.remoteUrl),
-    };
-  }, [environmentProjects, projectId]);
+  const ownProject = pullRequestLinkProject(project?.repositoryIdentity);
   const linking = usePullRequestLinking(threadRef.environmentId);
   const [pending, setPending] = useState(false);
 
-  useEffect(() => {
-    if (!open) return;
-    setReference("");
-    setDirty(false);
-    setSubmitError(null);
-    const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
-  }, [open]);
+  const [openSeen, setOpenSeen] = useState(open);
+  if (openSeen !== open) {
+    setOpenSeen(open);
+    if (open) {
+      setReference("");
+      setDirty(false);
+      setSubmitError(null);
+    }
+  }
 
-  const resolved = useMemo(
-    () =>
-      resolveLinkPullRequestInput({
-        reference,
-        project: ownProject,
-        hasProject: (reference) => linking.canLink(reference.url),
-      }),
-    [linking, ownProject, reference],
+  const resolved = resolveLinkPullRequestInput(
+    {
+      reference,
+      project: ownProject,
+      hasProject: (reference) => linking.canLink(reference.url),
+    },
+    resolveMessage,
   );
 
-  const submit = useCallback(async () => {
+  const submit = async () => {
+    if (submittingRef.current) return;
     setDirty(true);
     if (resolved === null || "error" in resolved) return;
+    submittingRef.current = true;
     setSubmitError(null);
     setPending(true);
-    try {
-      await linking.changeLink(threadRef, resolved.link.url, true);
-    } catch (error) {
-      setSubmitError(error instanceof Error ? error.message : "Could not link the pull request.");
+    const result = await settlePromise(() =>
+      linking.changeLink(threadRef, resolved.link.url, true),
+    );
+    submittingRef.current = false;
+    setPending(false);
+    if (result._tag === "Failure") {
+      const error = squashAtomCommandFailure(result);
+      setSubmitError(
+        thrownErrorMessage(error, resolveMessage) ??
+          resolveMessage(msg("Could not link the pull request.")),
+      );
       return;
-    } finally {
-      setPending(false);
     }
     onOpenChange(false);
-  }, [linking, onOpenChange, resolved, threadRef]);
+  };
 
   const validation = !dirty
     ? null
     : reference.trim().length === 0
-      ? "Paste a pull request URL or enter 123 / #123."
+      ? gt`Paste a pull request URL or enter 123 / #123.`
       : resolved === null
-        ? "Use a pull request URL, 123, or #123."
+        ? gt`Use a pull request URL, 123, or #123.`
         : "error" in resolved
           ? resolved.error
           : null;
 
   return (
     <Dialog open={open} onOpenChange={(next) => (pending ? undefined : onOpenChange(next))}>
-      <DialogPopup className="max-w-xl">
+      <DialogPopup className="max-w-110" initialFocus={inputRef}>
         <DialogHeader>
-          <DialogTitle>Link pull request</DialogTitle>
-          <DialogDescription>
-            Attach a pull request to this thread. A full URL can point at any repository on a host
-            this environment has a project for.
-          </DialogDescription>
+          <DialogTitle>
+            <T>Link pull request</T>
+          </DialogTitle>
+          <DialogDescription>{gt`Paste a pull request URL or enter 123 / #123.`}</DialogDescription>
         </DialogHeader>
-        <DialogPanel className="space-y-3">
-          <Input
-            ref={inputRef}
-            placeholder="Pull request URL or #42"
-            value={reference}
-            onChange={(event) => {
-              setDirty(true);
-              setReference(event.target.value);
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter") return;
-              event.preventDefault();
-              void submit();
-            }}
-          />
+        <DialogPanel>
+          <InputGroup>
+            <InputGroupAddon>
+              <PullRequestGlyph.link aria-hidden />
+            </InputGroupAddon>
+            <InputGroupInput
+              ref={inputRef}
+              font="mono"
+              placeholder={gt`Pull request URL or #42`}
+              value={reference}
+              readOnly={pending}
+              onChange={(event) => {
+                setDirty(true);
+                setReference(event.target.value);
+                setSubmitError(null);
+              }}
+              onKeyDown={(event) => {
+                if (
+                  event.key !== "Enter" ||
+                  event.repeat ||
+                  event.nativeEvent.isComposing ||
+                  event.keyCode === 229
+                ) {
+                  return;
+                }
+                event.preventDefault();
+                void submit();
+              }}
+            />
+          </InputGroup>
           {resolved !== null && "link" in resolved ? (
-            <p className="truncate text-muted-foreground text-xs">
-              {resolved.link.host}/{resolved.link.repository} #{resolved.link.number}
-            </p>
+            <LinkPullRequestPreview
+              environmentId={threadRef.environmentId}
+              projectId={project?.id}
+              link={resolved.link}
+            />
           ) : null}
           {(validation ?? submitError) ? (
             <p className="text-destructive text-xs">{validation ?? submitError}</p>
@@ -240,7 +270,7 @@ function LinkPullRequestDialog({
             onClick={() => onOpenChange(false)}
             disabled={pending}
           >
-            Cancel
+            <T>Cancel</T>
           </Button>
           <Button
             type="button"
@@ -248,7 +278,7 @@ function LinkPullRequestDialog({
             onClick={() => void submit()}
             disabled={pending || resolved === null || "error" in resolved}
           >
-            {pending ? "Linking..." : "Link"}
+            {pending ? gt`Linking...` : gt({ context: "verb, button" })`Link`}
           </Button>
         </DialogFooter>
       </DialogPopup>

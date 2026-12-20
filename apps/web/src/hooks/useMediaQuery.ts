@@ -1,4 +1,6 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { use, useSyncExternalStore } from "react";
+
+import { OwnerWindowContext } from "../lib/ownerWindow";
 
 const BREAKPOINTS = {
   "2xl": 1536,
@@ -57,31 +59,22 @@ function getServerSnapshot(): boolean {
 export type MediaQueryInput = {
   min?: Breakpoint | number;
   max?: Breakpoint | number;
-  /** Touch-like input (finger). Use "fine" for mouse/trackpad. */
   pointer?: "coarse" | "fine";
 };
 
+/** Matches against the window that shows the caller, so a thread pop-out follows its own size. */
 export function useMediaQuery(query: BreakpointQuery | MediaQueryInput | (string & {})): boolean {
   const mediaQuery = parseQuery(query);
+  const view = use(OwnerWindowContext) ?? (typeof window === "undefined" ? null : window);
 
-  const subscribe = useCallback(
-    (callback: () => void) => {
-      if (typeof window === "undefined") return () => {};
-      const mql = window.matchMedia(mediaQuery);
-      mql.addEventListener("change", callback);
-      return () => mql.removeEventListener("change", callback);
-    },
-    [mediaQuery],
-  );
+  const subscribe = (callback: () => void) => {
+    if (view === null) return () => {};
+    const mql = view.matchMedia(mediaQuery);
+    mql.addEventListener("change", callback);
+    return () => mql.removeEventListener("change", callback);
+  };
 
-  const getSnapshot = useCallback(() => {
-    if (typeof window === "undefined") return false;
-    return window.matchMedia(mediaQuery).matches;
-  }, [mediaQuery]);
+  const getSnapshot = () => view?.matchMedia(mediaQuery).matches ?? false;
 
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-}
-
-export function useIsMobile(): boolean {
-  return useMediaQuery("max-md");
 }

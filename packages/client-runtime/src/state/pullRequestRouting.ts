@@ -1,25 +1,35 @@
+import { msg } from "gt-i18n";
+import { translatableMessage } from "../errors/translatable.ts";
 import {
   WS_METHODS,
   PullRequestRef,
   PullRequestInvalidateInput,
+  PullRequestState,
+  PullRequestUnavailableError,
+  ProjectId,
   type EnvironmentId,
+  type PullRequestRoutingResult,
+  type PullRequestRoutingIdentityResult,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import { EnvironmentRegistry, EnvironmentNotRegisteredError } from "../connection/registry.ts";
-import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import * as EnvironmentRegistry from "../connection/registry.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
-  GitHubRoutingPermissions,
-  gitHubRoutingConnectionKey,
-} from "../connection/githubRoutingPermissions.ts";
+  PullRequestRoutingPermissions,
+  pullRequestRoutingConnectionKey,
+} from "../connection/pullRequestRoutingPermissions.ts";
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
-import { ConnectionProfileStore } from "../connection/profileStore.ts";
+import * as ConnectionProfileStore from "../connection/profileStore.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import {
-  request,
+  requestGuarded as request,
   EnvironmentRpcUnavailableError,
   type EnvironmentRpcInput,
   type EnvironmentUnaryRpcTag,
@@ -30,13 +40,18 @@ const reads = new Set<string>([
   WS_METHODS.pullRequestsStack,
   WS_METHODS.pullRequestsDetail,
   WS_METHODS.pullRequestsPreview,
+  WS_METHODS.pullRequestsChecks,
   WS_METHODS.pullRequestsActivity,
+  WS_METHODS.pullRequestsArtifacts,
   WS_METHODS.pullRequestsThreadComments,
   WS_METHODS.pullRequestsDiffFileContents,
   WS_METHODS.pullRequestsFilesViewed,
+  WS_METHODS.pullRequestsChangeBreakdown,
   WS_METHODS.pullRequestsReviewerCandidates,
   WS_METHODS.pullRequestsLabelCandidates,
 ]);
+// Review guides are not routed: each server keeps its own, so another server answering would
+// report none, or start a run nobody on the pull request's own server can see.
 const writes = new Set<string>([
   WS_METHODS.pullRequestsSetFilesViewed,
   WS_METHODS.pullRequestsRunAction,
@@ -51,28 +66,109 @@ const writes = new Set<string>([
   WS_METHODS.pullRequestsSetLabels,
 ]);
 const isRef = Schema.is(PullRequestRef);
+const hasState = Schema.is(
+  Schema.Struct({ state: PullRequestState, isDraft: Schema.optional(Schema.Boolean) }),
+);
 const isInvalidation = Schema.is(PullRequestInvalidateInput);
-const readTimeout = (environmentId: EnvironmentId) =>
+const readTimeout = (environmentId: EnvironmentId, onTimeout?: () => void) =>
   Effect.timeoutOrElse({
     duration: "30 seconds",
-    orElse: () =>
-      Effect.fail(
+    orElse: () => {
+      onTimeout?.();
+      return Effect.fail(
         new EnvironmentRpcUnavailableError({
           environmentId,
-          message: "The environment did not respond to the PR request.",
+          ...translatableMessage(msg("The environment did not respond to the PR request.")),
         }),
-      ),
+      );
+    },
   });
 interface RoutedRead {
   origin: EnvironmentId;
   reference: PullRequestRef;
   targets: Set<EnvironmentId>;
 }
-const routedReads = new WeakMap<EnvironmentRegistry["Service"], Map<string, RoutedRead>>();
-const isUnregistered = Schema.is(EnvironmentNotRegisteredError);
+const routedReads = new WeakMap<
+  EnvironmentRegistry.EnvironmentRegistry["Service"],
+  Map<string, RoutedRead>
+>();
+const isUnregistered = Schema.is(EnvironmentRegistry.EnvironmentNotRegisteredError);
+const isPullRequestUnavailable = Schema.is(PullRequestUnavailableError);
+const isProviderUnsupported = (error: unknown): boolean =>
+  isPullRequestUnavailable(error) && error.reason === "provider-unsupported";
 const encodeKey = Schema.encodeSync(
   Schema.fromJsonString(Schema.Array(Schema.NullOr(Schema.String))),
 );
+const routingKeyOf = (ref: PullRequestRef): string =>
+  encodeKey([ref.projectId, ref.host?.toLowerCase() ?? null, ref.repository.toLowerCase()]);
+type PendingMetadata<A> = WeakMap<RpcSession, Map<string, Deferred.Deferred<Exit.Exit<A>>>>;
+const pendingRouting: PendingMetadata<PullRequestRoutingResult | null> = new WeakMap();
+const pendingIdentities: PendingMetadata<PullRequestRoutingIdentityResult | null> = new WeakMap();
+// Once a server session reports provider-unsupported for a routing key, skip re-probing it until reconnect.
+const unsupportedRouting = new WeakMap<RpcSession, Set<string>>();
+
+function isRoutingUnsupported(session: Option.Option<RpcSession>, key: string): boolean {
+  return Option.isSome(session) && (unsupportedRouting.get(session.value)?.has(key) ?? false);
+}
+
+function rememberUnsupportedRouting(session: Option.Option<RpcSession>, key: string): void {
+  if (Option.isNone(session)) return;
+  const keys = unsupportedRouting.get(session.value) ?? new Set<string>();
+  keys.delete(key);
+  if (keys.size >= 256) {
+    const oldest = keys.values().next().value;
+    if (oldest !== undefined) keys.delete(oldest);
+  }
+  keys.add(key);
+  unsupportedRouting.set(session.value, keys);
+}
+
+const connectedSession = (
+  registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
+  id: EnvironmentId,
+) =>
+  registry
+    .run(
+      id,
+      EnvironmentSupervisor.EnvironmentSupervisor.pipe(
+        Effect.flatMap((s) => SubscriptionRef.get(s.session)),
+      ),
+    )
+    .pipe(Effect.orElseSucceed(() => Option.none()));
+
+function shareMetadataRead<A, R>(
+  pending: PendingMetadata<A>,
+  key: string,
+  probe: Effect.Effect<A, never, R>,
+): Effect.Effect<A, never, R | EnvironmentSupervisor.EnvironmentSupervisor> {
+  return Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+      const session = yield* SubscriptionRef.get(supervisor.session);
+      if (Option.isNone(session)) return yield* restore(probe);
+      const entries =
+        pending.get(session.value) ?? new Map<string, Deferred.Deferred<Exit.Exit<A>>>();
+      pending.set(session.value, entries);
+      const existing = entries.get(key);
+      if (existing !== undefined) {
+        const result = yield* restore(Deferred.await(existing));
+        // A cancelled first reader must not cancel the other readers waiting on its probe.
+        return yield* restore(
+          Exit.hasInterrupts(result) ? shareMetadataRead(pending, key, probe) : result,
+        );
+      }
+      const result = Deferred.makeUnsafe<Exit.Exit<A>>();
+      entries.set(key, result);
+      return yield* restore(probe).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => entries.delete(key)).pipe(
+            Effect.andThen(Deferred.succeed(result, exit)),
+          ),
+        ),
+      );
+    }),
+  );
+}
 
 function isLocal(entry: ConnectionCatalogEntry): boolean {
   const url =
@@ -89,7 +185,6 @@ function isLocal(entry: ConnectionCatalogEntry): boolean {
   }
 }
 
-/** A guard rejection is returned before the operation starts. Other write failures are ambiguous. */
 function rejectedBeforeDispatch(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -104,7 +199,7 @@ function rejectedBeforeDispatch(error: unknown): boolean {
 }
 
 const routingAllowed = Effect.fn("PullRequestRouting.allowed")(function* (
-  registry: EnvironmentRegistry["Service"],
+  registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
   originId: EnvironmentId,
   destinationId: EnvironmentId,
   write: boolean,
@@ -112,8 +207,14 @@ const routingAllowed = Effect.fn("PullRequestRouting.allowed")(function* (
   const entries = yield* SubscriptionRef.get(registry.entries);
   const origin = entries.get(originId);
   const destination = entries.get(destinationId);
-  if (!origin?.enabled || !destination?.enabled) return false;
-  const permissions = yield* GitHubRoutingPermissions;
+  if (
+    !origin?.enabled ||
+    !destination?.enabled ||
+    origin.unsupportedReason !== undefined ||
+    destination.unsupportedReason !== undefined
+  )
+    return false;
+  const permissions = yield* PullRequestRoutingPermissions;
   const source = yield* permissions.get(origin);
   const target = yield* permissions.get(destination);
   const allowed = write
@@ -122,13 +223,14 @@ const routingAllowed = Effect.fn("PullRequestRouting.allowed")(function* (
   if (!allowed) return false;
   for (const entry of [origin, destination]) {
     if (entry.target._tag !== "SshConnectionTarget") continue;
-    const profiles = yield* Effect.serviceOption(ConnectionProfileStore);
+    const profiles = yield* Effect.serviceOption(ConnectionProfileStore.ConnectionProfileStore);
     if (Option.isNone(profiles)) return false;
     const profile = yield* profiles.value
       .get(entry.target.connectionId)
       .pipe(Effect.orElseSucceed(() => Option.none()));
-    const key = gitHubRoutingConnectionKey(entry);
-    if (key === null || key !== gitHubRoutingConnectionKey({ ...entry, profile })) return false;
+    const key = pullRequestRoutingConnectionKey(entry);
+    if (key === null || key !== pullRequestRoutingConnectionKey({ ...entry, profile }))
+      return false;
   }
   return true;
 });
@@ -143,7 +245,7 @@ function matchesReference(reference: PullRequestRef, filter: PullRequestRef): bo
 }
 
 const invalidateTarget = Effect.fn("PullRequestRouting.invalidateTarget")(function* (
-  registry: EnvironmentRegistry["Service"],
+  registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
   origin: EnvironmentId,
   target: EnvironmentId,
   inputs: ReadonlyArray<PullRequestInvalidateInput>,
@@ -153,7 +255,7 @@ const invalidateTarget = Effect.fn("PullRequestRouting.invalidateTarget")(functi
     inputs,
     (input) =>
       registry.run(target, request(WS_METHODS.pullRequestsInvalidate, input)).pipe(
-        // GitHub already accepted the write. A stalled reader must not delay its confirmation.
+        // A stalled reader must not delay the write's answer.
         Effect.timeoutOption("1 second"),
         Effect.orElseSucceed(() => undefined),
       ),
@@ -161,16 +263,71 @@ const invalidateTarget = Effect.fn("PullRequestRouting.invalidateTarget")(functi
   );
 });
 
+/**
+ * The origin owns the threads linked to this pull request, but a routed read never reaches it.
+ * Tell it which state the read saw so it checks again.
+ */
+const reportState = (
+  { allowStale: _allowStale, expectedAccountId: _expectedAccountId, ...reference }: PullRequestRef,
+  status: { readonly state: PullRequestState; readonly isDraft?: boolean | undefined },
+) =>
+  request(WS_METHODS.pullRequestsReportState, {
+    reference,
+    state: status.state,
+    ...(status.isDraft === undefined ? {} : { isDraft: status.isDraft }),
+  }).pipe(Effect.timeoutOption("5 seconds"), Effect.ignore, Effect.forkDetach, Effect.asVoid);
+
+export interface PullRequestRouterOptions {
+  /**
+   * Called on each successful read whose reply carries a `projectId`: passes the origin
+   * environment's serving project when the origin answered, or `undefined` when an alternate
+   * answered and its reply was rewritten to the requested presentation `projectId`.
+   */
+  readonly onServingProject?: (
+    environmentId: EnvironmentId,
+    reference: PullRequestRef,
+    servingProjectId: ProjectId | undefined,
+  ) => void;
+}
+
 /** Credentials stay on their environments. Only a verified host and account cross the wire. */
-export function createPullRequestRouter() {
+export function createPullRequestRouter(options?: PullRequestRouterOptions) {
+  const reportServingProject = (
+    environmentId: EnvironmentId,
+    reference: PullRequestRef,
+    result: unknown,
+    fromOrigin: boolean,
+  ) => {
+    if (
+      options?.onServingProject === undefined ||
+      typeof result !== "object" ||
+      result === null ||
+      !("projectId" in result) ||
+      typeof result.projectId !== "string"
+    ) {
+      return;
+    }
+    options.onServingProject(
+      environmentId,
+      reference,
+      fromOrigin ? ProjectId.make(result.projectId) : undefined,
+    );
+  };
+
   const routedRequest = Effect.fn("PullRequestRouting.request")(function* <
     T extends EnvironmentUnaryRpcTag,
-  >(tag: T, input: EnvironmentRpcInput<T>, sourceRead?: ReturnType<typeof request<T>>) {
+  >(
+    tag: T,
+    input: EnvironmentRpcInput<T>,
+    sourceRead?: ReturnType<typeof request<T>>,
+    unroutedSource?: ReturnType<typeof request<T>>,
+  ) {
     const source = sourceRead ?? request(tag, input);
+    const fallbackSource = unroutedSource ?? source;
     if (tag === WS_METHODS.pullRequestsInvalidate && isInvalidation(input)) {
       const result = yield* request(tag, input);
-      const origin = yield* EnvironmentSupervisor;
-      const registry = yield* EnvironmentRegistry;
+      const origin = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       const used = routedReads.get(registry);
       const targets = new Map<EnvironmentId, PullRequestRef>();
       for (const entry of used?.values() ?? []) {
@@ -195,8 +352,8 @@ export function createPullRequestRouter() {
       return yield* request(tag, input);
     }
     const ref = input;
-    const origin = yield* EnvironmentSupervisor;
-    const registry = yield* EnvironmentRegistry;
+    const origin = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     const entries = yield* SubscriptionRef.get(registry.entries);
     const sourceEntry = entries.get(origin.target.environmentId);
     const used = routedReads.get(registry) ?? new Map<string, RoutedRead>();
@@ -208,62 +365,80 @@ export function createPullRequestRouter() {
       ref.repository.toLowerCase(),
       String(ref.number),
     ]);
-    const finish = (operation: ReturnType<typeof request<T>>) =>
-      operation.pipe(
-        Effect.tap(() => {
-          if (!writes.has(tag) || used.size === 0) return Effect.void;
-          const targets = new Map<EnvironmentId, PullRequestRef[]>([
-            [origin.target.environmentId, [ref]],
-          ]);
-          for (const entry of used.values()) {
-            if (
-              entry.origin !== origin.target.environmentId ||
-              !matchesReference(entry.reference, ref)
-            )
-              continue;
-            for (const target of [...entry.targets, origin.target.environmentId]) {
-              const refs = targets.get(target) ?? [];
-              if (!refs.some((existing) => existing.host === entry.reference.host))
-                refs.push(entry.reference);
-              targets.set(target, refs);
-            }
-          }
-          return Effect.forEach(
-            targets,
-            ([target, refs]) =>
-              invalidateTarget(registry, origin.target.environmentId, target, [
-                ...refs.map((reference) => ({
-                  reference,
-                  ...(tag === WS_METHODS.pullRequestsSetFilesViewed
-                    ? { filesViewedOnly: true }
-                    : {}),
-                })),
-                ...(tag === WS_METHODS.pullRequestsSetFilesViewed ? [] : [{}]),
-              ]),
-            { concurrency: 4, discard: true },
-          );
-        }),
+    const invalidateReaders = Effect.suspend(() => {
+      if (!writes.has(tag) || used.size === 0) return Effect.void;
+      const targets = new Map<EnvironmentId, PullRequestRef[]>([
+        [origin.target.environmentId, [ref]],
+      ]);
+      for (const entry of used.values()) {
+        if (entry.origin !== origin.target.environmentId || !matchesReference(entry.reference, ref))
+          continue;
+        for (const target of [...entry.targets, origin.target.environmentId]) {
+          const refs = targets.get(target) ?? [];
+          if (!refs.some((existing) => existing.host === entry.reference.host))
+            refs.push(entry.reference);
+          targets.set(target, refs);
+        }
+      }
+      return Effect.forEach(
+        targets,
+        ([target, refs]) =>
+          invalidateTarget(registry, origin.target.environmentId, target, [
+            ...refs.map((reference) => ({
+              reference,
+              ...(tag === WS_METHODS.pullRequestsSetFilesViewed ? { filesViewedOnly: true } : {}),
+            })),
+            ...(tag === WS_METHODS.pullRequestsSetFilesViewed ? [] : [{}]),
+          ]),
+        { concurrency: 4, discard: true },
       );
+    });
+    // A failed viewed-files batch may have applied some paths. Other writes invalidate on success.
+    const finish = (operation: ReturnType<typeof request<T>>) =>
+      tag === WS_METHODS.pullRequestsSetFilesViewed
+        ? operation.pipe(Effect.ensuring(invalidateReaders))
+        : operation.pipe(Effect.tap(() => invalidateReaders));
     const alternatives = [];
     for (const [id, entry] of entries) {
       if (id === origin.target.environmentId) continue;
       if (!(yield* routingAllowed(registry, origin.target.environmentId, id, writes.has(tag))))
         continue;
-      const connected = yield* registry
-        .run(id, EnvironmentSupervisor.pipe(Effect.flatMap((s) => SubscriptionRef.get(s.session))))
-        .pipe(Effect.orElseSucceed(() => Option.none()));
-      if (Option.isSome(connected)) alternatives.push({ id, local: isLocal(entry) });
+      const connected = yield* connectedSession(registry, id);
+      if (Option.isNone(connected)) continue;
+      if (tag === WS_METHODS.pullRequestsChecks) {
+        const supported = yield* connected.value.initialConfig.pipe(
+          Effect.map((config) => config.environment.capabilities.pullRequestChecks === true),
+          Effect.timeout("2 seconds"),
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(false),
+          ),
+        );
+        if (!supported) continue;
+      }
+      alternatives.push({ id, local: isLocal(entry) });
     }
-    if (alternatives.length === 0) return yield* finish(source);
+    if (alternatives.length === 0) return yield* finish(fallbackSource);
 
-    const identity = yield* request(WS_METHODS.pullRequestsRouting, ref).pipe(
+    const originSession = yield* SubscriptionRef.get(origin.session);
+    const routingKey = routingKeyOf(ref);
+    if (isRoutingUnsupported(originSession, routingKey)) return yield* finish(fallbackSource);
+
+    const identityProbe = request(WS_METHODS.pullRequestsRouting, ref).pipe(
+      Effect.tapError((error) =>
+        isProviderUnsupported(error)
+          ? Effect.sync(() => rememberUnsupportedRouting(originSession, routingKey))
+          : Effect.void,
+      ),
       Effect.timeout("2 seconds"),
       Effect.catchCause((cause) =>
         Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(null),
       ),
     );
-    // Old servers and unknown accounts retain the existing path.
-    if (identity === null || identity.provider !== "github") return yield* finish(source);
+    const identity = yield* reads.has(tag)
+      ? shareMetadataRead(pendingRouting, routingKey, identityProbe)
+      : identityProbe;
+    // The source server answers only for a host whose account it can verify.
+    if (identity === null) return yield* finish(fallbackSource);
 
     const routedInput = {
       ...input,
@@ -286,6 +461,11 @@ export function createPullRequestRouter() {
         ? guardedSource
         : registry.run(id, request(tag, routedInput))
       ).pipe(
+        Effect.tap((result) =>
+          id !== origin.target.environmentId && hasState(result)
+            ? reportState(ref, result)
+            : Effect.void,
+        ),
         Effect.tap(() =>
           Effect.sync(() => {
             const entry = used.get(refKey) ?? {
@@ -305,7 +485,7 @@ export function createPullRequestRouter() {
           isUnregistered(error)
             ? new EnvironmentRpcUnavailableError({
                 environmentId: id,
-                message: "The environment was removed.",
+                ...translatableMessage(msg("The environment was removed.")),
               })
             : error,
         ),
@@ -318,8 +498,27 @@ export function createPullRequestRouter() {
           if (!(yield* routingAllowed(registry, origin.target.environmentId, id, writes.has(tag))))
             return yield* visit(index + 1);
           // An older server would discard expectedAccountId. Verify it implements the guard first.
+          // The repository picks the account on a host that signs in per repository owner.
+          const alternateProbe = request(WS_METHODS.pullRequestsRoutingIdentity, {
+            host: identity.host,
+            repository: ref.repository,
+          }).pipe(
+            Effect.timeout("2 seconds"),
+            Effect.catchCause((cause) =>
+              Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(null),
+            ),
+          );
           const alternate = yield* registry
-            .run(id, request(WS_METHODS.pullRequestsRoutingIdentity, { host: identity.host }))
+            .run(
+              id,
+              reads.has(tag)
+                ? shareMetadataRead(
+                    pendingIdentities,
+                    encodeKey([identity.host.toLowerCase(), ref.repository.toLowerCase()]),
+                    alternateProbe,
+                  )
+                : alternateProbe,
+            )
             .pipe(
               Effect.timeout("2 seconds"),
               Effect.catchCause((cause) =>
@@ -328,7 +527,7 @@ export function createPullRequestRouter() {
             );
           if (
             alternate === null ||
-            alternate.provider !== "github" ||
+            alternate.provider !== identity.provider ||
             alternate.host.toLowerCase() !== identity.host.toLowerCase() ||
             alternate.accountId !== identity.accountId
           ) {
@@ -338,18 +537,10 @@ export function createPullRequestRouter() {
             return yield* visit(index + 1);
         }
         const operation = run(id);
-        return yield* (reads.has(tag) ? operation.pipe(readTimeout(id)) : operation).pipe(
-          Effect.catch((error) => {
-            if (
-              (reads.has(tag) || rejectedBeforeDispatch(error)) &&
-              index + 1 < candidates.length
-            ) {
-              return visit(index + 1);
-            }
-            return Effect.fail(error);
-          }),
+        const fromAlternate = id !== origin.target.environmentId;
+        const attempt = (reads.has(tag) ? operation.pipe(readTimeout(id)) : operation).pipe(
           Effect.map((result) =>
-            typeof result === "object" && result !== null && "projectId" in result
+            fromAlternate && typeof result === "object" && result !== null && "projectId" in result
               ? {
                   ...result,
                   projectId: ref.projectId,
@@ -358,6 +549,20 @@ export function createPullRequestRouter() {
                     : {}),
                 }
               : result,
+          ),
+          Effect.tap((result) =>
+            reads.has(tag) && fromAlternate
+              ? Effect.sync(() =>
+                  reportServingProject(origin.target.environmentId, ref, result, false),
+                )
+              : Effect.void,
+          ),
+        );
+        return yield* attempt.pipe(
+          Effect.catchIf(
+            (error) =>
+              (reads.has(tag) || rejectedBeforeDispatch(error)) && index + 1 < candidates.length,
+            () => visit(index + 1),
           ),
         );
       });
@@ -370,27 +575,51 @@ export function createPullRequestRouter() {
     input: EnvironmentRpcInput<T>,
   ) {
     if (!reads.has(tag) || !isRef(input)) return yield* routedRequest(tag, input);
-    const registry = yield* EnvironmentRegistry;
+    const origin = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const observeOrigin = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.tap((result) =>
+          Effect.sync(() => reportServingProject(origin.target.environmentId, input, result, true)),
+        ),
+      );
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     const entries = yield* SubscriptionRef.get(registry.entries);
-    if (entries.size < 2) return yield* request(tag, input);
-    const origin = yield* EnvironmentSupervisor;
-    let allowed = false;
+    if (entries.size < 2) return yield* observeOrigin(request(tag, input));
+    const originSession = yield* SubscriptionRef.get(origin.session);
+    if (isRoutingUnsupported(originSession, routingKeyOf(input))) {
+      return yield* observeOrigin(request(tag, input));
+    }
+    let hasConnectedAlternate = false;
     for (const id of entries.keys()) {
-      if (
-        id !== origin.target.environmentId &&
-        (yield* routingAllowed(registry, origin.target.environmentId, id, false))
-      ) {
-        allowed = true;
+      if (id === origin.target.environmentId) continue;
+      if (!(yield* routingAllowed(registry, origin.target.environmentId, id, false))) continue;
+      if (Option.isSome(yield* connectedSession(registry, id))) {
+        hasConnectedAlternate = true;
         break;
       }
     }
-    if (!allowed) return yield* request(tag, input);
+    if (!hasConnectedAlternate) return yield* observeOrigin(request(tag, input));
     const strictInput = { ...input, allowStale: false };
+    let sourceStarted = false;
+    let sourceTimedOut = false;
     const source = yield* Effect.cached(
-      request(tag, strictInput).pipe(readTimeout(origin.target.environmentId)),
+      Effect.suspend(() => {
+        sourceStarted = true;
+        return observeOrigin(
+          request(tag, strictInput).pipe(
+            readTimeout(origin.target.environmentId, () => {
+              sourceTimedOut = true;
+            }),
+          ),
+        );
+      }),
+    );
+    // Without routing the strict, capped read buys nothing: read as a single environment would.
+    const unroutedSource = Effect.suspend(() =>
+      !sourceStarted || sourceTimedOut ? observeOrigin(request(tag, input)) : source,
     );
     const sourceEntry = entries.get(origin.target.environmentId);
-    const routed = routedRequest(tag, strictInput, source);
+    const routed = routedRequest(tag, strictInput, source, unroutedSource);
     return yield* (
       sourceEntry !== undefined && isLocal(sourceEntry)
         ? source.pipe(Effect.catch(() => routed))
@@ -399,7 +628,7 @@ export function createPullRequestRouter() {
       Effect.catch((error) =>
         input.allowStale !== false &&
         (tag === WS_METHODS.pullRequestsSummary || tag === WS_METHODS.pullRequestsDetail)
-          ? request(tag, input)
+          ? observeOrigin(request(tag, input))
           : Effect.fail(error),
       ),
     );

@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off -- Bound session-bus registration at a native callback boundary.
+// oxlint-disable effecttsgo/global-timers -- Bound session-bus registration at a native callback boundary.
 import { Message, MessageType, NameFlag, RequestNameReply, sessionBus } from "dbus-next";
 
 import {
@@ -6,7 +6,6 @@ import {
   NIRI_CAPTURE_PATH as PATH,
 } from "./linuxCaptureSession.ts";
 
-/** Niri owns the keybinding; this endpoint triggers capture without first focusing T3. */
 export async function startNiriCaptureShortcut(
   appId: string,
   onCapture: () => void,

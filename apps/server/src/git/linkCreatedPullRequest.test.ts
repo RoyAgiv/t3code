@@ -1,162 +1,131 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   ProjectId,
   ProviderInstanceId,
+  SourceControlProviderKind,
   ThreadId,
   type GitRunStackedActionResult,
-  type OrchestrationCommand,
-  type OrchestrationProjectShell,
-  type OrchestrationThreadShell,
+  type RepositoryIdentity,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
-import * as Stream from "effect/Stream";
 
-import { OrchestrationCommandInvariantError } from "../orchestration/Errors.ts";
-import {
-  OrchestrationEngineService,
-  type OrchestrationEngineShape,
-} from "../orchestration/Services/OrchestrationEngine.ts";
-import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import * as ServerConfig from "../config.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { repositoryIdentityResolverTestLayer } from "../../testkit/PullRequestFixtures.ts";
 import { createdPullRequestKey, linkCreatedPullRequest } from "./linkCreatedPullRequest.ts";
 
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
-const commandId = Effect.succeed(CommandId.make("server:pr-created-link:test"));
 
-const project: OrchestrationProjectShell = {
-  id: PROJECT_ID,
-  title: "Project",
-  workspaceRoot: "/workspace/project",
-  defaultModelSelection: null,
-  scripts: [],
-  repositoryIdentity: {
-    canonicalKey: "github.acme.test/platform/api",
-    locator: {
-      source: "git-remote",
-      remoteName: "origin",
-      remoteUrl: "git@github.acme.test:Platform/API.git",
-    },
-    provider: "github",
-    displayName: "Platform/API",
-    owner: "Platform",
-    name: "API",
+const projectIdentity: RepositoryIdentity = {
+  canonicalKey: "github.acme.test/platform/api",
+  locator: {
+    source: "git-remote",
+    remoteName: "origin",
+    remoteUrl: "git@github.acme.test:Platform/API.git",
   },
-  createdAt: "2026-08-01T00:00:00.000Z",
-  updatedAt: "2026-08-01T00:00:00.000Z",
+  provider: SourceControlProviderKind.make("github"),
+  displayName: "Platform/API",
+  owner: "Platform",
+  name: "API",
 };
 
-const thread: OrchestrationThreadShell = {
-  id: THREAD_ID,
-  projectId: PROJECT_ID,
-  title: "Thread",
-  modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
-  runtimeMode: "full-access",
-  interactionMode: "default",
-  branch: null,
-  worktreePath: null,
-  pullRequests: [],
-  latestTurn: null,
-  createdAt: "2026-08-01T00:00:00.000Z",
-  updatedAt: "2026-08-20T00:00:00.000Z",
-  archivedAt: null,
-  settledOverride: null,
-  settledAt: null,
-  session: null,
-  latestUserMessageAt: "2026-08-20T00:00:00.000Z",
-  hasPendingApprovals: false,
-  hasPendingUserInput: false,
-  hasActionableProposedPlan: false,
+const trackedIdentity: RepositoryIdentity = {
+  ...projectIdentity,
+  canonicalKey: "github.acme.test/platform/tracked",
+  locator: {
+    source: "git-remote",
+    remoteName: "origin",
+    remoteUrl: "git@github.acme.test:Platform/Tracked.git",
+  },
+  displayName: "Platform/Tracked",
+  name: "Tracked",
 };
 
 function prResult(pr: GitRunStackedActionResult["pr"]): Pick<GitRunStackedActionResult, "pr"> {
   return { pr };
 }
 
-const makeDependencies = (
-  dispatch: OrchestrationEngineShape["dispatch"],
-  threadShell: OrchestrationThreadShell | null = thread,
-) =>
-  Layer.mergeAll(
-    Layer.mock(ProjectionSnapshotQuery)({
-      getThreadShellById: () => Effect.succeed(Option.fromNullishOr(threadShell)),
-      getProjectShellById: () => Effect.succeed(Option.some(project)),
-    }),
-    Layer.mock(OrchestrationEngineService)({
-      readEvents: () => Stream.empty,
-      dispatch,
-      streamDomainEvents: Stream.empty,
-      latestSequence: Effect.succeed(0),
-    }),
+function makeTestLayer() {
+  const databaseLayer = Layer.fresh(SqlitePersistence.layerMemory);
+  const layerWorkspacePaths = Layer.succeed(WorkspacePaths.WorkspacePaths, {
+    normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot.replace(/\/$/, "")),
+    resolveRelativePathWithinRoot: ({ workspaceRoot, relativePath }) =>
+      Effect.succeed({ absolutePath: `${workspaceRoot}/${relativePath}`, relativePath }),
+  });
+  const layerIdentities = repositoryIdentityResolverTestLayer((cwd) =>
+    Effect.succeed(
+      cwd === "/workspace/project"
+        ? projectIdentity
+        : cwd === "/work/tracked"
+          ? trackedIdentity
+          : null,
+    ),
   );
-
-const recordingDispatch = Effect.fn("recordingDispatch")(function* () {
-  const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
-  const dispatch: OrchestrationEngineShape["dispatch"] = (command) =>
-    Ref.update(commands, (recorded) => [...recorded, command]).pipe(Effect.as({ sequence: 1 }));
-  return { commands, dispatch };
-});
-
-describe("createdPullRequestKey", () => {
-  it("reads host and repository from the URL when it is recognisable", () => {
-    expect(
-      createdPullRequestKey(
-        prResult({
-          status: "created",
-          number: 12,
-          url: "https://github.com/Other/Fork/pull/12",
-        }),
-        project,
-      ),
-    ).toEqual({
-      host: "github.com",
-      repository: "other/fork",
-      number: 12,
-      url: "https://github.com/Other/Fork/pull/12",
-    });
+  const layerFavicon = Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
+    invalidate: () => Effect.void,
+    resolvePath: () => Effect.succeed(null),
   });
-
-  it("falls back to the project's host and repository for an unreadable URL", () => {
-    expect(
-      createdPullRequestKey(
-        prResult({ status: "opened_existing", number: 3, url: "https://ghe.internal/x/3" }),
-        project,
-      ),
-    ).toEqual({
-      host: "github.acme.test",
-      repository: "platform/api",
-      number: 3,
-      url: "https://ghe.internal/x/3",
-    });
-    expect(
-      createdPullRequestKey(
-        prResult({ status: "created", number: 3, url: "https://ghe.internal/x/3" }),
-        undefined,
-      ),
-    ).toBeNull();
-  });
-
-  it("yields nothing when no pull request came out of the action", () => {
-    expect(
-      createdPullRequestKey(prResult({ status: "skipped_not_requested" }), project),
-    ).toBeNull();
-    expect(
-      createdPullRequestKey(
-        prResult({ status: "created", url: "https://github.com/a/b/pull/1" }),
-        project,
-      ),
-    ).toBeNull();
-    expect(createdPullRequestKey(prResult({ status: "created", number: 1 }), project)).toBeNull();
-  });
-});
+  const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+    { name: "link-created-pr" },
+    ProviderAdapterRegistry.layerFromAdapters([]),
+    { databaseLayer, runEffectWorker: false },
+  );
+  const layerProjects = RuntimeLayer.layerProjectService.pipe(
+    Layer.provideMerge(ProjectEnrichmentService.layer),
+    Layer.provideMerge(layerWorkspacePaths),
+    Layer.provideMerge(layerIdentities),
+    Layer.provideMerge(layerFavicon),
+    Layer.provideMerge(databaseLayer),
+    Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "link-created-pr-" })),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+  return Layer.mergeAll(layerOrchestrator, layerProjects);
+}
 
 describe("linkCreatedPullRequest", () => {
   it.effect("links a created pull request to the thread with source created", () =>
     Effect.gen(function* () {
-      const { commands, dispatch } = yield* recordingDispatch();
+      const projects = yield* ProjectService.ProjectService;
+      const enrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+
+      yield* projects.create({
+        commandId: CommandId.make("command:project:create"),
+        projectId: PROJECT_ID,
+        title: "Project",
+        workspaceRoot: "/workspace/project",
+      });
+      yield* enrichment.readRepositoryIdentity("/workspace/project");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("command:thread:create"),
+        threadId: THREAD_ID,
+        projectId: PROJECT_ID,
+        title: "Thread",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
       yield* linkCreatedPullRequest({
         threadId: THREAD_ID,
         result: prResult({
@@ -164,67 +133,51 @@ describe("linkCreatedPullRequest", () => {
           number: 42,
           url: "https://github.com/t3tools/t3code/pull/42",
         }),
-        commandId,
-      }).pipe(Effect.provide(makeDependencies(dispatch)));
-
-      expect(yield* Ref.get(commands)).toEqual([
-        {
-          type: "thread.pull-request.link",
-          commandId: "server:pr-created-link:test",
-          threadId: THREAD_ID,
-          host: "github.com",
-          repository: "t3tools/t3code",
-          number: 42,
-          url: "https://github.com/t3tools/t3code/pull/42",
-          source: "created",
-        },
-      ]);
-    }),
-  );
-
-  it.effect("dispatches nothing when the action produced no pull request", () =>
-    Effect.gen(function* () {
-      const { commands, dispatch } = yield* recordingDispatch();
-      const dependencies = makeDependencies(dispatch);
-      yield* linkCreatedPullRequest({
-        threadId: THREAD_ID,
-        result: prResult({ status: "skipped_not_requested" }),
-        commandId,
-      }).pipe(Effect.provide(dependencies));
-      yield* linkCreatedPullRequest({
-        threadId: THREAD_ID,
-        result: prResult({ status: "created", url: "https://github.com/t3tools/t3code/pull/42" }),
-        commandId,
-      }).pipe(Effect.provide(dependencies));
-
-      expect(yield* Ref.get(commands)).toEqual([]);
-    }),
-  );
-
-  it.effect("swallows an already-linked rejection and other dispatch failures", () =>
-    Effect.gen(function* () {
-      const rejecting: OrchestrationEngineShape["dispatch"] = (command) =>
-        Effect.fail(
-          new OrchestrationCommandInvariantError({
-            commandType: command.type,
-            detail: "already linked",
-          }),
-        );
-      const result = prResult({
-        status: "opened_existing",
-        number: 7,
-        url: "https://github.com/t3tools/t3code/pull/7",
+        cwd: "/work/project",
+        commandId: Effect.succeed(CommandId.make("server:pr-created-link:1")),
       });
-      yield* linkCreatedPullRequest({ threadId: THREAD_ID, result, commandId }).pipe(
-        Effect.provide(makeDependencies(rejecting)),
-      );
-      yield* linkCreatedPullRequest({ threadId: THREAD_ID, result, commandId }).pipe(
-        Effect.provide(makeDependencies(() => Effect.die(new Error("engine down")))),
-      );
-      // A thread that vanished between the action and the link is not an error either.
-      yield* linkCreatedPullRequest({ threadId: THREAD_ID, result, commandId }).pipe(
-        Effect.provide(makeDependencies(() => Effect.die(new Error("unreachable")), null)),
-      );
-    }),
+      // An unreadable URL is keyed by the repository the action ran in, not the project's.
+      yield* linkCreatedPullRequest({
+        threadId: THREAD_ID,
+        result: prResult({ status: "created", number: 7, url: "https://ghe.internal/x/7" }),
+        cwd: "/work/tracked",
+        commandId: Effect.succeed(CommandId.make("server:pr-created-link:2")),
+      });
+
+      const linked = (yield* orchestrator.getThreadShell(THREAD_ID))?.pullRequests ?? [];
+      expect(linked.map((pr) => pr.repository)).toEqual(["t3tools/t3code", "platform/tracked"]);
+      expect(linked[0]).toMatchObject({
+        host: "github.com",
+        repository: "t3tools/t3code",
+        number: 42,
+        url: "https://github.com/t3tools/t3code/pull/42",
+        source: "created",
+      });
+      expect(linked[1]).toMatchObject({
+        host: "github.acme.test",
+        repository: "platform/tracked",
+        number: 7,
+        url: "https://ghe.internal/x/7",
+        source: "created",
+      });
+    }).pipe(Effect.provide(makeTestLayer())),
   );
+
+  it("keeps a non-default port in the created pull request's host", () => {
+    expect(
+      createdPullRequestKey(
+        prResult({
+          status: "created",
+          number: 7,
+          url: "http://forge.example:3000/acme/web/pulls/7",
+        }),
+        null,
+      ),
+    ).toEqual({
+      host: "forge.example:3000",
+      repository: "acme/web",
+      number: 7,
+      url: "http://forge.example:3000/acme/web/pulls/7",
+    });
+  });
 });

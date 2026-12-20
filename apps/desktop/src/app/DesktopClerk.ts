@@ -1,18 +1,34 @@
 import { createClerkBridge } from "@clerk/electron";
+import * as NodeURL from "node:url";
 import { storage } from "@clerk/electron/storage";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import { msg } from "gt-i18n";
 
+import { codexAuthDeliveryUrl, readCodexAuthHandoff } from "@t3tools/shared/codexAuthHandoff";
+import { receiveCodexAuthCallback, CodexAuthCallbackError } from "./CodexAuthCallback.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
+import * as ElectronShell from "../electron/ElectronShell.ts";
+import { m } from "../i18n/messages.ts";
+import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
+import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
+import { readPairingAppLink } from "@t3tools/shared/remote";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isExecutableFileWithNode } from "@t3tools/shared/shell";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
+import * as DesktopUserData from "./DesktopUserData.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import * as DesktopState from "./DesktopState.ts";
+import * as DesktopWebLinks from "./DesktopWebLinks.ts";
 
 declare const __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: string | undefined;
 
@@ -45,10 +61,22 @@ export class DesktopClerkBridgeCleanupError extends Schema.TaggedError<DesktopCl
 export class DesktopClerk extends Context.Service<
   DesktopClerk,
   {
-    readonly configure: Effect.Effect<
+    readonly configure: (options?: {
+      readonly relaunch?: (
+        reason: string,
+        execPath: string,
+        reportFailure: Effect.Effect<void>,
+      ) => Effect.Effect<void>;
+      readonly awaitLanguageReady?: Effect.Effect<void>;
+    }) => Effect.Effect<
       void,
       never,
-      ElectronApp.ElectronApp | ElectronWindow.ElectronWindow | Scope.Scope
+      | ElectronApp.ElectronApp
+      | ElectronDialog.ElectronDialog
+      | ElectronWindow.ElectronWindow
+      | DesktopState.DesktopState
+      | DesktopWebLinks.DesktopWebLinks
+      | Scope.Scope
     >;
   }
 >()("@t3tools/desktop/app/DesktopClerk") {}
@@ -72,9 +100,17 @@ export const desktopClerkFrontendApiHostname = resolveDesktopClerkFrontendApiHos
     : __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__,
 );
 
-function createDesktopClerkBridge(stateDir: string, isDevelopment: boolean) {
+const decodeLaunchInstanceMetadata = Schema.decodeUnknownOption(
+  Schema.Struct({
+    stageLabel: Schema.Literals(["Dev", "Beta", "Nightly"]),
+    execPath: Schema.String,
+  }),
+);
+
+function createDesktopClerkBridge(tokenDirectory: string, isDevelopment: boolean) {
   return createClerkBridge({
-    storage: storage({ path: stateDir }),
+    storage: storage({ path: tokenDirectory }),
+    manageSingleInstanceLock: false,
     passkeys: true,
     renderer: {
       scheme: ElectronProtocol.getDesktopScheme(isDevelopment),
@@ -83,23 +119,63 @@ function createDesktopClerkBridge(stateDir: string, isDevelopment: boolean) {
   });
 }
 
-/** @public Service construction is part of the canonical Effect module API. */
+// Matches devSupervisedLaunchFlag in apps/desktop/scripts/dev-electron.mjs.
+const DEV_SUPERVISED_LAUNCH_FLAG = "--t3code-dev-supervised";
+
+/** @public */
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const electronApp = yield* ElectronApp.ElectronApp;
+  const shell = yield* ElectronShell.ElectronShell;
+  const path = yield* Path.Path;
 
-  // Electron scopes the single-instance lock to the userData directory and
-  // creates that directory when the lock is acquired. The SDK bridge takes
-  // the lock at creation, so userData must already point at the real
-  // directory here — under the default productName-derived path, acquiring
-  // the lock would create "T3 Code (Alpha)" and make the legacy-install
-  // detection in resolveUserDataPath match on fresh installs.
-  const userDataPath = yield* DesktopAppIdentity.resolveUserDataPath;
+  // Must not yield: the bridge registers a scheme Electron rejects once ready.
+  const userDataPath = yield* DesktopUserData.resolveUserDataPath(environment);
   yield* electronApp.setPath("userData", userDataPath);
 
-  const bridge = yield* Effect.acquireRelease(
+  const env = yield* HostProcess.Environment;
+  const execPath =
+    (environment.platform === "linux" ? env.APPIMAGE?.trim() : undefined) ||
+    (yield* HostProcess.ExecutablePath);
+  const { baseName, stageLabel } = environment.branding;
+  // Clerk skips the profile lock on macOS. Interrupt before runtime construction because quit is asynchronous.
+  if (!(yield* electronApp.requestSingleInstanceLock({ stageLabel, execPath }))) {
+    yield* electronApp.quit;
+    return yield* Effect.interrupt;
+  }
+  // Chromium opens these caches at the first event-loop turn, before ready.
+  yield* DesktopUserData.clearStaleGpuCaches({
+    userDataPath,
+    electronVersion: process.versions.electron,
+  });
+
+  const pendingSecondInstances: Array<readonly [readonly string[], unknown]> = [];
+  let handleSecondInstance = (argv: readonly string[], additionalData?: unknown) => {
+    pendingSecondInstances.push([argv, additionalData]);
+  };
+  yield* electronApp.on(
+    "second-instance",
+    (_event: unknown, argv: readonly string[], _cwd?: string, additionalData?: unknown) => {
+      handleSecondInstance(argv, additionalData);
+    },
+  );
+  // macOS hands a launch link to open-url, which can fire before configure runs.
+  const pendingOpenUrls: Array<string> = [];
+  let handleOpenUrl = (url: string) => {
+    pendingOpenUrls.push(url);
+    return true;
+  };
+  yield* electronApp.on("open-url", (event: { preventDefault: () => void }, url: string) => {
+    if (handleOpenUrl(url)) event.preventDefault();
+  });
+
+  yield* Effect.acquireRelease(
     Effect.try({
-      try: () => createDesktopClerkBridge(environment.stateDir, environment.isDevelopment),
+      try: () =>
+        createDesktopClerkBridge(
+          path.resolve(environment.stateDir, "clerk"),
+          environment.isDevelopment,
+        ),
       catch: (cause) =>
         new DesktopClerkBridgeInitializationError({
           stateDir: environment.stateDir,
@@ -120,33 +196,197 @@ export const make = Effect.gen(function* () {
   );
 
   return DesktopClerk.of({
-    configure: Effect.gen(function* () {
+    configure: Effect.fn("desktop.clerk.configure")(function* (options) {
       const electronApp = yield* ElectronApp.ElectronApp;
+      const electronDialog = yield* ElectronDialog.ElectronDialog;
       const electronWindow = yield* ElectronWindow.ElectronWindow;
+      const webLinks = yield* DesktopWebLinks.DesktopWebLinks;
+      const { quitClosedWindows } = yield* DesktopState.DesktopState;
       const context = yield* Effect.context<ElectronWindow.ElectronWindow>();
       const runPromise = Effect.runPromiseWith(context);
+      let channelSwitchPromptOpen = false;
 
-      // The SDK bridge holds Electron's single-instance lock (acquired at
-      // bridge creation) so OAuth deep-link callbacks on Windows/Linux are
-      // forwarded to the running app. In a secondary instance the bridge has
-      // already begun quitting the app; app.quit() is asynchronous, so stop
-      // bootstrap here before whenReady can fire.
-      if (!bridge.isPrimaryInstance) {
-        yield* electronApp.quit;
-        return yield* Effect.interrupt;
-      }
+      const promptChannelSwitch = (additionalData: unknown) => {
+        const incoming = decodeLaunchInstanceMetadata(additionalData);
+        if (
+          Option.isNone(incoming) ||
+          incoming.value.stageLabel === stageLabel ||
+          !path.isAbsolute(incoming.value.execPath)
+        )
+          return false;
+        if (channelSwitchPromptOpen) return true;
+        channelSwitchPromptOpen = true;
+        const requestedApp = `${baseName} (${incoming.value.stageLabel})`;
+        const runningApp = environment.displayName;
+        const targetExecPath = incoming.value.execPath;
+        let switching = false;
+        void runPromise(
+          Effect.gen(function* () {
+            yield* electronApp.whenReady;
+            if (options?.awaitLanguageReady) yield* options.awaitLanguageReady;
+            const mainWindow = yield* electronWindow.currentMainOrFirst;
+            if (Option.isSome(mainWindow)) yield* electronWindow.reveal(mainWindow.value);
+            const { response } = yield* electronDialog.showMessageBox(
+              {
+                type: "question",
+                message: m(msg`Switch to ${{ requestedApp }}?`),
+                detail: m(
+                  msg`Switching will close ${{ runningApp }}. Commands in local terminals will stop, and running agents may be interrupted.`,
+                ),
+                buttons: [m(msg`Switch to ${{ requestedApp }}`), m(msg("Cancel"))],
+                defaultId: 1,
+                cancelId: 1,
+              },
+              Option.getOrUndefined(mainWindow),
+            );
+            if (response !== 0 || !options?.relaunch) return;
+            const cannotSwitch = m(msg`Can't switch to ${{ requestedApp }}`);
+            if (!(yield* Effect.promise(() => isExecutableFileWithNode(targetExecPath)))) {
+              return yield* electronDialog.showErrorBox(
+                cannotSwitch,
+                m(msg("Check that the app is still installed and you have permission to open it.")),
+              );
+            }
+            switching = true;
+            yield* options.relaunch(
+              `switch channel to ${requestedApp}`,
+              targetExecPath,
+              electronDialog.showErrorBox(
+                cannotSwitch,
+                m(
+                  msg`${{ runningApp }} will close after this message. Open ${{ requestedApp }} yourself to continue.`,
+                ),
+              ),
+            );
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not prompt to switch desktop channel", cause),
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (!switching) channelSwitchPromptOpen = false;
+              }),
+            ),
+          ),
+        );
+        return true;
+      };
 
-      yield* electronApp.on("second-instance", () => {
+      const startProviderAuthHandoff = (value: string | undefined) => {
+        if (!value) return false;
+        const request = readCodexAuthHandoff(value, environment.isDevelopment);
+        if (!request) return false;
+        void runPromise(
+          Effect.gen(function* () {
+            yield* electronApp.whenReady;
+            yield* Effect.tryPromise({
+              try: (signal) =>
+                receiveCodexAuthCallback(
+                  request.authorizationUrl,
+                  (url) => runPromise(shell.openExternal(url)),
+                  (callbackUrl) => codexAuthDeliveryUrl(request, callbackUrl),
+                  signal,
+                ),
+              catch: () =>
+                new CodexAuthCallbackError({
+                  detail:
+                    "Could not receive hosted web ChatGPT sign-in. Retry or use the redirect URL in the web app.",
+                }),
+            });
+          }).pipe(
+            Effect.catch(() => Effect.logWarning("Could not complete ChatGPT desktop handoff.")),
+          ),
+        );
+        return true;
+      };
+      const resumeProviderAuth = (value: string | undefined) => {
+        const destination = providerAuthReturnUrl(value);
+        const expectedOrigin = `${ElectronProtocol.getDesktopScheme(environment.isDevelopment)}://app`;
+        if (!destination?.startsWith(`${expectedOrigin}/`)) return false;
         void runPromise(
           Effect.gen(function* () {
             const mainWindow = yield* electronWindow.currentMainOrFirst;
-            if (Option.isSome(mainWindow)) {
-              yield* electronWindow.reveal(mainWindow.value);
-            }
+            if (Option.isNone(mainWindow)) return;
+            yield* Effect.promise(() => mainWindow.value.loadURL(destination));
+            yield* electronWindow.reveal(mainWindow.value);
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not return to provider setup", cause),
+            ),
+          ),
+        );
+        return true;
+      };
+      const openAppLink = (value: string | undefined) => {
+        if (!value || (promptLinkAppPath(value) === null && readPairingAppLink(value) === null))
+          return false;
+        void runPromise(webLinks.receive(value));
+        return true;
+      };
+      const args = yield* HostProcess.Arguments;
+      args.some((value) => startProviderAuthHandoff(value) || openAppLink(value));
+      const openWebLink = (url: string) => {
+        if (!DesktopWebLinks.isWebLink(url)) return false;
+        void runPromise(webLinks.receive(url));
+        return true;
+      };
+      handleOpenUrl = (url) =>
+        startProviderAuthHandoff(url) ||
+        resumeProviderAuth(url) ||
+        openWebLink(url) ||
+        openAppLink(url);
+      for (const url of pendingOpenUrls.splice(0)) handleOpenUrl(url);
+      yield* electronApp.on("open-file", (event: { preventDefault: () => void }, path: string) => {
+        if (!DesktopWebLinks.isWebPageFile(path)) return;
+        event.preventDefault();
+        void runPromise(webLinks.receive(NodeURL.pathToFileURL(path).href));
+      });
+      const appSchemePrefix = `${ElectronProtocol.getDesktopScheme(environment.isDevelopment)}://`;
+      let relaunchAfterQuit = false;
+      handleSecondInstance = (argv, additionalData) => {
+        // dev-electron.mjs tags its launches. One that lost the single-instance lock to a
+        // window still running must not pull that window forward.
+        if (argv?.includes(DEV_SUPERVISED_LAUNCH_FLAG)) return;
+        // Quit has closed every window but still holds the lock, so this launch already quit.
+        // Electron starts it again once this process exits.
+        if (Ref.getUnsafe(quitClosedWindows)) {
+          if (relaunchAfterQuit) return;
+          relaunchAfterQuit = true;
+          const incoming = decodeLaunchInstanceMetadata(additionalData);
+          void runPromise(
+            electronApp.relaunch({
+              execPath:
+                Option.isSome(incoming) && path.isAbsolute(incoming.value.execPath)
+                  ? incoming.value.execPath
+                  : execPath,
+              args: argv?.slice(1) ?? [],
+            }),
+          );
+          return;
+        }
+        if (
+          argv?.some(
+            (value) =>
+              startProviderAuthHandoff(value) || resumeProviderAuth(value) || openAppLink(value),
+          )
+        )
+          return;
+        // Clerk handles its own app-scheme OAuth callbacks; never treat them as a channel switch.
+        const hasAppSchemeUrl = argv?.some((value) =>
+          value.toLowerCase().startsWith(appSchemePrefix),
+        );
+        if (!hasAppSchemeUrl && promptChannelSwitch(additionalData)) return;
+        void runPromise(
+          Effect.gen(function* () {
+            const mainWindow = yield* electronWindow.currentMainOrFirst;
+            if (Option.isSome(mainWindow)) yield* electronWindow.reveal(mainWindow.value);
           }),
         );
-      });
-    }).pipe(Effect.withSpan("desktop.clerk.configure")),
+      };
+      for (const [argv, additionalData] of pendingSecondInstances.splice(0)) {
+        handleSecondInstance(argv, additionalData);
+      }
+    }),
   });
 });
 

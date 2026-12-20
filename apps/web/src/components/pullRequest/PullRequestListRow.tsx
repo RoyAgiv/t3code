@@ -6,36 +6,26 @@ import type {
 import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
-import { formatRelativeTimeLabel } from "~/timestampFormat";
+import { textDirection } from "~/textDirection";
+import { RelativeTime } from "~/components/RelativeTime";
 
 import { MiddleTruncate } from "../ui/middle-truncate";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   PullRequestActorAvatar,
   PullRequestConflictGlyph,
   PullRequestStateGlyph,
 } from "./pullRequestPresentation";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-/**
- * The one row shape both pull request lists share: the full page and a thread's linked panel.
- * A status column, then two lines — number and title with the diff counts on the right;
- * author and whatever else the caller shows under them with the time on the right. The column
- * stacks the lifecycle glyph over the checks glyph, so what a pull request is and how it is
- * doing read top to bottom at the left edge, and the right edge is only numbers and time. The
- * page puts repository and labels there, the panel puts the branches there. The caller owns
- * the wrapper (a link on the panel, a button on the page) and hands in the slots.
- */
 export const PULL_REQUEST_ROW_CLASS =
   "group/pr-row flex w-full items-center gap-2 rounded-md py-1 pr-1 text-left";
+
+export const PULL_REQUEST_PAGE_ROW_CLASS =
+  "min-w-0 flex-1 cursor-pointer px-3 py-2.5 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring";
 
 export const PULL_REQUEST_ROW_NUMBER_CLASS =
   "shrink-0 font-mono text-xs tabular-nums text-muted-foreground";
 
-/**
- * The conflict warning rides the corner of the lifecycle glyph, over the arrow's merge circle,
- * so the leading slot stays one icon wide and titles line up whether or not a row is blocked.
- * The background fill cuts it out of the glyph beneath.
- */
 export function PullRequestRowGlyph({
   state,
   isDraft,
@@ -48,7 +38,6 @@ export function PullRequestRowGlyph({
   isDraft: boolean;
   mergeability?: PullRequestMergeability | undefined;
   baseBranch?: string | undefined;
-  /** Under the lifecycle glyph, level with the second line: the checks glyph. */
   below?: ReactNode;
   className?: string;
 }) {
@@ -56,8 +45,7 @@ export function PullRequestRowGlyph({
     <span className={cn("flex w-4 shrink-0 flex-col items-center gap-0.5", className)}>
       <span className="relative inline-flex">
         <PullRequestStateGlyph state={state} isDraft={isDraft} />
-        {/* The wrapper takes the offset, not the icon, so the tooltip trigger inside keeps the
-            badge's size and anchors the popup to it. */}
+        {/* Offset the wrapper to keep the badge-sized tooltip trigger anchored. */}
         <span className="absolute -right-1 -bottom-1 inline-flex">
           <PullRequestConflictGlyph
             state={state}
@@ -68,7 +56,7 @@ export function PullRequestRowGlyph({
           />
         </span>
       </span>
-      {below ? <span className="inline-flex text-[11px]">{below}</span> : null}
+      {below ? <span className="inline-flex text-2xs">{below}</span> : null}
     </span>
   );
 }
@@ -80,42 +68,72 @@ export function PullRequestRowLines({
   signals,
   meta,
   metaClassName,
+  metaStatus,
   updatedAt,
+  layout = "panel",
 }: {
-  /** The `#n` reference, already wrapped in whatever tooltip or menu the caller wants on it. */
   number: ReactNode;
-  title: ReactNode;
-  /** Right end of the first line: stack, diff counts. */
+  title: string;
   status?: ReactNode;
-  /** Right after the title text: checks and review verdict glyphs. */
   signals?: ReactNode;
-  /** Left of the second line: author, then repository and labels or the branches. */
   meta?: ReactNode;
   metaClassName?: string;
+  /** Right of the second line, before the time: what the pull request is waiting on. */
+  metaStatus?: ReactNode;
   updatedAt?: string | null | undefined;
+  /** Page rows read title first with the number after it; narrow panels lead with the number. */
+  layout?: "panel" | "page";
 }) {
+  const page = layout === "page";
   return (
     <span className="min-w-0 flex-1">
-      <span className="flex min-w-0 items-center gap-1.5">
-        {number}
-        <span className="min-w-0 truncate text-sm">{title}</span>
+      <span
+        className={cn(
+          "flex min-w-0 items-center gap-1.5",
+          // A narrow list gives the title its own line or two; the number and signals follow it.
+          page &&
+            "@max-md/issue-list:flex-wrap @max-md/issue-list:gap-y-1 @max-md/pr-list:flex-wrap @max-md/pr-list:gap-y-1",
+        )}
+      >
+        {page ? null : number}
+        <span
+          className={cn(
+            "min-w-0 truncate text-sm",
+            page &&
+              "@max-md/issue-list:w-full @max-md/issue-list:line-clamp-2 @max-md/issue-list:whitespace-normal @max-md/issue-list:wrap-anywhere @max-md/pr-list:w-full @max-md/pr-list:line-clamp-2 @max-md/pr-list:whitespace-normal @max-md/pr-list:wrap-anywhere",
+          )}
+          dir={textDirection(title)}
+        >
+          {title}
+        </span>
+        {page ? number : null}
         {signals ? (
-          <span className="flex shrink-0 items-center gap-1 text-[11px]">{signals}</span>
+          <span className="flex shrink-0 items-center gap-1 text-2xs">{signals}</span>
         ) : null}
         {status ? (
-          <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[11px]">{status}</span>
+          <span className="ml-auto flex shrink-0 items-center gap-1.5 text-2xs">{status}</span>
         ) : null}
       </span>
       <span
         className={cn(
-          "flex min-w-0 items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground",
+          "flex min-w-0 items-center gap-1.5 overflow-hidden text-2xs text-muted-foreground",
+          metaStatus && "@max-md/pr-list:flex-wrap @max-md/pr-list:gap-y-1",
           metaClassName,
         )}
       >
         {meta}
-        {updatedAt ? (
+        {metaStatus ? (
+          <span className="ml-auto flex min-w-0 max-w-3/5 shrink-0 items-center gap-2 pl-2 @max-md/pr-list:ml-0 @max-md/pr-list:max-w-none @max-md/pr-list:basis-full @max-md/pr-list:justify-between @max-md/pr-list:pl-0">
+            {metaStatus}
+            {updatedAt ? (
+              <span className="shrink-0 whitespace-nowrap tabular-nums">
+                <RelativeTime timestamp={updatedAt} />
+              </span>
+            ) : null}
+          </span>
+        ) : updatedAt ? (
           <span className="ml-auto shrink-0 whitespace-nowrap tabular-nums">
-            {formatRelativeTimeLabel(updatedAt)}
+            <RelativeTime timestamp={updatedAt} />
           </span>
         ) : null}
       </span>
@@ -123,7 +141,6 @@ export function PullRequestRowLines({
   );
 }
 
-/** Avatar and login at the meta line's own size, with the actor's full name on hover. */
 export function PullRequestRowAuthor({
   actor,
   className,
@@ -135,31 +152,23 @@ export function PullRequestRowAuthor({
 }) {
   const login = actor?.login ?? "ghost";
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={<span className={cn("inline-flex min-w-0 items-center gap-1", className)} />}
-      >
-        <PullRequestActorAvatar actor={actor} className="size-3.5" />
-        <span className={cn("truncate", labelClassName)}>{login}</span>
-      </TooltipTrigger>
-      <TooltipPopup side="top">
-        {actor?.name && actor.name !== login ? `${actor.name} (@${login})` : login}
-      </TooltipPopup>
-    </Tooltip>
+    <SharedTooltipTrigger
+      render={<span className={cn("inline-flex min-w-0 items-center gap-1", className)} />}
+      label={actor?.name && actor.name !== login ? `${actor.name} (@${login})` : login}
+    >
+      <PullRequestActorAvatar actor={actor} className="size-3.5" />
+      <span className={cn("truncate", labelClassName)}>{login}</span>
+    </SharedTooltipTrigger>
   );
 }
 
-/**
- * `head → base`, in the mono the branches are typed in, each cut in the middle when the row is
- * short of room. The base keeps its width up to a share of the line, so a long head cannot
- * squeeze a short `main` out; the arrow stays readable so the two are not read as one name.
- */
 export function PullRequestRowBranches({ head, base }: { head: string; base: string }) {
   return (
     <span className="flex min-w-0 items-center gap-1 font-mono">
-      <MiddleTruncate value={head} />
-      <span className="shrink-0">→</span>
-      <MiddleTruncate value={base} className="max-w-[45%] shrink-0" />
+      {/* Cap-aligned so the mono branches sit on the sans author's baseline. */}
+      <MiddleTruncate value={head} variant="cap-aligned" />
+      <span className="shrink-0 [text-box:trim-both_cap_alphabetic]">→</span>
+      <MiddleTruncate value={base} variant="cap-aligned" className="max-w-[45%] shrink-0" />
     </span>
   );
 }

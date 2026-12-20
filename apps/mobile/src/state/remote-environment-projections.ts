@@ -5,7 +5,7 @@ import type {
 import { connectionCatalogDisplayUrl } from "@t3tools/client-runtime/connection";
 import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
 import * as Option from "effect/Option";
-import { Atom } from "effect/unstable/reactivity";
+import { Atom } from "effect/reactivity";
 
 import type { SavedRemoteConnection } from "../lib/connection";
 import type { EnvironmentRuntimeState } from "./remote-runtime-types";
@@ -52,7 +52,10 @@ export function createRemoteEnvironmentProjectionAtoms(input: {
             : displayUrl.replace(/^http:/, "ws:")
           : new URL(socketUrl).origin;
       const authorization = prepared?.httpAuthorization ?? null;
-      const relayManaged = presentation.entry.target._tag === "RelayConnectionTarget";
+      // Credentials follow the route in use, which may not be the preferred one.
+      const relayManaged = prepared
+        ? prepared.target._tag === "RelayConnectionTarget"
+        : presentation.entry.target._tag === "RelayConnectionTarget";
 
       previousEntry = presentation.entry;
       previousPrepared = prepared;
@@ -98,7 +101,9 @@ export function createRemoteEnvironmentProjectionAtoms(input: {
         previous !== null &&
         connection.phase === previousConnection?.phase &&
         connection.error === previousConnection?.error &&
+        connection.i18nError === previousConnection?.i18nError &&
         connection.traceId === previousConnection?.traceId &&
+        connection.awaitingApproval === previousConnection?.awaitingApproval &&
         serverConfig === previousServerConfig
       ) {
         return previous;
@@ -109,7 +114,11 @@ export function createRemoteEnvironmentProjectionAtoms(input: {
       previous = {
         connectionState: connection.phase,
         connectionError: connection.error,
+        ...(connection.i18nError !== undefined
+          ? { i18nConnectionError: connection.i18nError }
+          : {}),
         connectionErrorTraceId: connection.traceId,
+        ...(connection.awaitingApproval ? { connectionAwaitingApproval: true as const } : {}),
         serverConfig,
       };
       return previous;
@@ -117,4 +126,34 @@ export function createRemoteEnvironmentProjectionAtoms(input: {
   });
 
   return { savedConnectionAtom, runtimeStateAtom };
+}
+
+function sameEnvironmentLabels(
+  left: ReadonlyMap<EnvironmentId, string>,
+  right: ReadonlyMap<EnvironmentId, string>,
+): boolean {
+  if (left.size !== right.size) return false;
+  for (const [environmentId, label] of left) {
+    if (!right.has(environmentId) || right.get(environmentId) !== label) return false;
+  }
+  return true;
+}
+
+export function createSavedEnvironmentLabelsAtom(
+  catalogValueAtom: Atom.Atom<{
+    readonly entries: ReadonlyMap<EnvironmentId, { readonly target: { readonly label: string } }>;
+  }>,
+): Atom.Atom<ReadonlyMap<EnvironmentId, string>> {
+  let previous: ReadonlyMap<EnvironmentId, string> = new Map();
+  return Atom.make((get) => {
+    const { entries } = get(catalogValueAtom);
+    const next = new Map<EnvironmentId, string>();
+    for (const [environmentId, entry] of entries) {
+      next.set(environmentId, entry.target.label);
+    }
+    if (!sameEnvironmentLabels(previous, next)) {
+      previous = next;
+    }
+    return previous;
+  }).pipe(Atom.withLabel("mobile:saved-environment-labels"));
 }

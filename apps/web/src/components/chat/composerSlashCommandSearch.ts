@@ -12,12 +12,7 @@ type SlashSearchItem = Extract<
   { type: "slash-command" | "provider-slash-command" | "skill" }
 >;
 
-/**
- * A provider expands a slash command only when it opens the whole message;
- * anywhere else it reaches the agent as literal text, so it is not offered
- * there. Built-ins apply locally on selection and skills insert a `$` mention
- * the server dispatches from any position, so both stay available.
- */
+/** Only skills and the model picker work inside a message. */
 export function slashCommandItemsForPromptPosition(
   items: ReadonlyArray<SlashSearchItem>,
   isAtPromptStart: boolean,
@@ -25,7 +20,9 @@ export function slashCommandItemsForPromptPosition(
   if (isAtPromptStart) {
     return [...items];
   }
-  return items.filter((item) => item.type !== "provider-slash-command");
+  return items.filter(
+    (item) => item.type === "skill" || (item.type === "slash-command" && item.command === "model"),
+  );
 }
 
 function scoreSlashCommandItem(item: SlashSearchItem, query: string): number | null {
@@ -42,13 +39,16 @@ function scoreSlashCommandItem(item: SlashSearchItem, query: string): number | n
   }
 
   const primaryValue =
-    item.type === "slash-command" ? item.command.toLowerCase() : item.command.name.toLowerCase();
-  const description = item.description.toLowerCase();
+    item.type === "slash-command"
+      ? item.command.toLowerCase()
+      : item.command.name.normalize("NFC").toLowerCase();
+  const description = item.description.normalize("NFC").toLowerCase();
+  const commandQuery = query.normalize("NFC");
 
   const scores = [
     scoreQueryMatch({
       value: primaryValue,
-      query,
+      query: commandQuery,
       exactBase: 0,
       prefixBase: 2,
       boundaryBase: 4,
@@ -58,7 +58,7 @@ function scoreSlashCommandItem(item: SlashSearchItem, query: string): number | n
     }),
     scoreQueryMatch({
       value: description,
-      query,
+      query: commandQuery,
       exactBase: 20,
       prefixBase: 22,
       boundaryBase: 24,
