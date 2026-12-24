@@ -250,3 +250,45 @@ it("names the automatic item Automatic workers while placed on MacBook", async (
 
   await expect.poll(optionLabels).toEqual(["Automatic workers", "MacBook"]);
 });
+
+it("shows an unavailable MacBook as a disabled choice instead of omitting it", async () => {
+  const onAutoEnvironment = vi.fn();
+  const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
+
+  await using screen = await render(
+    <BranchToolbarEnvironmentSelector
+      autoEnvironmentLabel="Automatic workers"
+      autoEnvironmentItemLabel="Automatic workers"
+      onAutoEnvironment={onAutoEnvironment}
+      envLocked={false}
+      environmentId={WORKER}
+      availableEnvironments={[
+        {
+          environmentId: MACBOOK,
+          projectId: null,
+          label: "MacBook unavailable",
+          machine: "laptop",
+          isPrimary: false,
+          disabled: true,
+        },
+      ]}
+      onEnvironmentChange={onEnvironmentChange}
+    />,
+    { router: false },
+  );
+
+  const trigger = screen.getByRole("combobox", { name: "Run on" });
+  await trigger.click();
+
+  const optionLabels = () =>
+    page
+      .getByRole("option")
+      .elements()
+      .map((element) => element.textContent?.trim());
+
+  await expect.poll(optionLabels).toEqual(["Automatic workers", "MacBook unavailable"]);
+  await expect
+    .element(page.getByRole("option", { name: "MacBook unavailable" }))
+    .toHaveAttribute("data-disabled");
+  expect(onEnvironmentChange).not.toHaveBeenCalled();
+});

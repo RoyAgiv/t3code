@@ -118,11 +118,13 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { environmentPresentations } from "../../state/presentation";
 import {
   approvalRedirectNotice,
+  automaticWorkersSendWarning,
   composerDraftContentChanged,
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
 } from "./composerSend.logic";
+import type { OwnerPlacementPolicy } from "@t3tools/contracts/settings";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
 import {
@@ -289,6 +291,7 @@ interface ComposerSendInput {
   readonly openUsageLimits: UsageLimitsPanel["open"];
   readonly clearUsageLimitsFor: UsageLimitsPanel["clearFor"];
   readonly needsLoadBalancing: boolean;
+  readonly ownerPlacementPolicy: OwnerPlacementPolicy | null;
   readonly loadBalancing: DraftEnvironmentRouting["loadBalancing"];
   readonly refreshBeforeSend: DraftEnvironmentRouting["refreshBeforeSend"];
   readonly readPendingEnvironmentChange: DraftEnvironmentRouting["readPendingEnvironmentChange"];
@@ -390,6 +393,7 @@ export function useComposerSend(input: ComposerSendInput) {
     openUsageLimits,
     clearUsageLimitsFor,
     needsLoadBalancing,
+    ownerPlacementPolicy,
     loadBalancing,
     refreshBeforeSend,
     readPendingEnvironmentChange,
@@ -601,18 +605,22 @@ export function useComposerSend(input: ComposerSendInput) {
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       toastManager.add({
         type: "warning",
-        ...loadBalancingSendWarning(
-          {
-            pending: loadBalancing.pending,
-            threadContexts: draft ? referencedThreadContexts(draft) : [],
-            candidateEnvironmentIds: logicalProjectEnvironments.map(
-              (candidate) => candidate.environmentId,
-            ),
-            draftEnvironmentId: environmentId,
-            linkedEnvironments,
-          },
-          m,
-        ),
+        // Owner placement waits truthfully: no manual-override suggestion and
+        // no local fallback — the draft stays unsent until a worker can take it.
+        ...(ownerPlacementPolicy
+          ? automaticWorkersSendWarning(m, loadBalancing.pending)
+          : loadBalancingSendWarning(
+              {
+                pending: loadBalancing.pending,
+                threadContexts: draft ? referencedThreadContexts(draft) : [],
+                candidateEnvironmentIds: logicalProjectEnvironments.map(
+                  (candidate) => candidate.environmentId,
+                ),
+                draftEnvironmentId: environmentId,
+                linkedEnvironments,
+              },
+              m,
+            )),
       });
       return;
     }

@@ -483,7 +483,9 @@ const RunContextSelector = memo(function RunContextSelector({
                       <MenuRadioItem
                         data-pin-item-id={env.environmentId}
                         disabled={
-                          envLocked || (!onEnvironmentChange && env.environmentId !== environmentId)
+                          env.disabled === true ||
+                          envLocked ||
+                          (!onEnvironmentChange && env.environmentId !== environmentId)
                         }
                         value={env.environmentId}
                         closeOnClick
@@ -834,8 +836,12 @@ export const BranchToolbar = memo(function BranchToolbar({
   const addTargets = machineLocked ? [] : cloneTargets;
   const onAddToMachine = (targetEnvironmentId: EnvironmentId | null) =>
     openAddProjectToMachine({ projectRef: activeProjectRef, targetEnvironmentId });
-  // A project on one machine still gets the picker when it can be added to another.
-  const hasMultipleEnvironments = (availableEnvironments?.length ?? 0) > 1 || addTargets.length > 0;
+  // A project on one machine still gets the picker when it can be added to
+  // another — or when owner placement narrows the choices to its two options.
+  const hasMultipleEnvironments =
+    (availableEnvironments?.length ?? 0) > 1 ||
+    addTargets.length > 0 ||
+    environmentOptionsOverride !== undefined;
   const showEnvironmentPicker =
     !machineLocked && hasMultipleEnvironments && onEnvironmentChange !== undefined;
   const activeEnvironmentOption =
@@ -880,7 +886,9 @@ export const BranchToolbar = memo(function BranchToolbar({
     previousWorktreeLabel,
     previousWorktreeBranch: previousWorktreeSeed?.branch ?? null,
     onUsePreviousWorktree,
-    addTargets,
+    // Owner placement's routine menu has exactly two choices; adding the
+    // project to another machine stays in the advanced settings controls.
+    addTargets: environmentOptionsOverride !== undefined ? [] : addTargets,
     onAddToMachine,
   } satisfies RunContextSelectorProps;
 
@@ -959,7 +967,9 @@ export const BranchToolbar = memo(function BranchToolbar({
                 environmentId={environmentId}
                 availableEnvironments={environmentOptionsOverride ?? availableEnvironments}
                 {...(showEnvironmentPicker ? { onEnvironmentChange } : {})}
-                {...(addTargets.length > 0 ? { onAddToMachine: () => onAddToMachine(null) } : {})}
+                {...(environmentOptionsOverride === undefined && addTargets.length > 0
+                  ? { onAddToMachine: () => onAddToMachine(null) }
+                  : {})}
               />
               {showGitControls ? (
                 <Separator

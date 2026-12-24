@@ -370,6 +370,9 @@ export const LoadBalancingWeights = Schema.Record(
  * "Automatic workers" and may be explicitly placed on the one configured
  * workstation. IDs are stable enrollment identities set by the owner in
  * settings, never baked into source. Absent means legacy generic routing.
+ * Automatic placement runs only with positive evidence: a non-empty worker
+ * allowlist AND a named held production identity; until both are configured
+ * it defers instead of guessing.
  */
 export const OwnerPlacementPolicy = Schema.Struct({
   macbookEnvironmentId: EnvironmentId,

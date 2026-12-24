@@ -25,6 +25,8 @@ export interface EnvironmentOption {
   isPrimary: boolean;
   pinned?: boolean;
   machine: EnvironmentMachineKind;
+  /** Offered but not selectable (for example an unavailable registered workstation). */
+  disabled?: boolean;
 }
 
 /** "Add to another machine" stays muted until hovered: easy to find, quieter than the machines. */

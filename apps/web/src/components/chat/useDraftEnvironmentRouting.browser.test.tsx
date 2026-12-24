@@ -784,20 +784,20 @@ function withPlatformOs(
   return { ...input, environmentById };
 }
 
-it("routes a fresh automatic draft only to authorized linux workers under owner placement", async () => {
+it("pins a fresh automatic draft to the authorized linux worker and sends without reranking", async () => {
   const { a, b, draftId, input, store } = fanoutSetup();
-  // a is the configured darwin workstation; b is the only authorized worker.
+  // a is the configured darwin workstation; b is the only admitted worker.
   const ownerPlacementPolicy: OwnerPlacementPolicy = {
     macbookEnvironmentId: a,
     workerEnvironmentIds: [b],
-    heldEnvironmentIds: [],
+    heldEnvironmentIds: [EnvironmentId.make("env-held-production")],
   };
   store.setDraftThreadContext(draftId, {
     branch: "main",
     envMode: "worktree",
     workspaceExplicit: true,
     environmentSelection: "auto",
-    loadBalancedEnvironmentId: a,
+    loadBalancedEnvironmentId: null,
   });
   const prepared = vi.fn();
   await using screen = await render(
@@ -810,13 +810,51 @@ it("routes a fresh automatic draft only to authorized linux workers under owner 
       onPrepared={prepared}
     />,
   );
+  await vi.waitFor(() =>
+    expect(store.getDraftSession(draftId)).toMatchObject({
+      environmentId: b,
+      environmentSelection: "auto",
+      loadBalancedEnvironmentId: b,
+    }),
+  );
   await screen.getByRole("button", { name: "Send" }).click();
   await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(true));
-  // The pre-send rerank sees only the worker — never the primary MacBook.
-  expect(resources.refreshSelection).toHaveBeenCalledWith([b]);
+  // The pin is stable: sending rechecks it instead of reranking to a new host.
+  expect(resources.refreshSelection).not.toHaveBeenCalled();
+  expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
+});
+
+it("does not rerank a pinned draft when its worker becomes ineligible", async () => {
+  const { a, b, draftId, input, store } = fanoutSetup();
+  const ownerPlacementPolicy: OwnerPlacementPolicy = {
+    macbookEnvironmentId: a,
+    workerEnvironmentIds: [b],
+    heldEnvironmentIds: [EnvironmentId.make("env-held-production")],
+  };
+  store.setDraftThreadContext(draftId, {
+    branch: "main",
+    envMode: "worktree",
+    workspaceExplicit: true,
+    environmentSelection: "auto",
+    loadBalancedEnvironmentId: null,
+  });
+  const routed = {
+    ...withPlatformOs(input, new Map([[a, "darwin"], [b, "linux"]])),
+    ownerPlacementPolicy,
+    draftThread: store.getDraftSession(draftId),
+  };
+  const prepared = vi.fn();
+  await using screen = await render(<Harness input={routed} onPrepared={prepared} />);
+  await vi.waitFor(() =>
+    expect(store.getDraftSession(draftId)?.loadBalancedEnvironmentId).toBe(b),
+  );
+  await screen.rerender(<Harness input={withOfflineMachine(routed, b)} onPrepared={prepared} />);
+  await screen.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(false));
+  // Still pinned to the same host, unsent — never silently moved or restarted.
+  expect(resources.refreshSelection).not.toHaveBeenCalled();
   expect(store.getDraftSession(draftId)).toMatchObject({
     environmentId: b,
-    environmentSelection: "auto",
     loadBalancedEnvironmentId: b,
   });
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
@@ -835,7 +873,7 @@ it("leaves a draft unsent and unchanged when no automatic worker can take it", a
     envMode: "worktree",
     workspaceExplicit: true,
     environmentSelection: "auto",
-    loadBalancedEnvironmentId: a,
+    loadBalancedEnvironmentId: null,
   });
   const prepared = vi.fn();
   await using screen = await render(

@@ -204,7 +204,8 @@ export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvir
                   value={environmentValue(env.environmentId)}
                   data-pin-item-id={env.environmentId}
                   disabled={
-                    onEnvironmentChange === undefined && env.environmentId !== environmentId
+                    env.disabled === true ||
+                    (onEnvironmentChange === undefined && env.environmentId !== environmentId)
                   }
                 >
                   <span className="flex w-full min-w-0 items-center gap-1.5">

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   automaticWorkerEnvironmentIds,
+  hasAuthoritativePlacementPolicy,
   isAutomaticWorkerEnvironment,
   macbookEnvironmentId,
   type PlacementEnvironmentCandidate,
@@ -47,17 +48,26 @@ describe("automatic workers", () => {
     expect(isAutomaticWorkerEnvironment(candidate(workerA, undefined), policy)).toBe(false);
   });
 
-  it("without an allowlist, every positively classified linux machine except held counts", () => {
-    const openPolicy: OwnerPlacementPolicy = {
+  it("defers when the policy lacks positive admission or a held production identity", () => {
+    // An empty allowlist admits nobody — it never means "all linux".
+    const noWorkers: OwnerPlacementPolicy = {
       macbookEnvironmentId: macbook,
       workerEnvironmentIds: [],
       heldEnvironmentIds: [held],
     };
-    expect(isAutomaticWorkerEnvironment(candidate("env-any-linux", "linux"), openPolicy)).toBe(
-      true,
-    );
-    expect(isAutomaticWorkerEnvironment(candidate(held, "linux"), openPolicy)).toBe(false);
-    expect(isAutomaticWorkerEnvironment(candidate(macbook, "linux"), openPolicy)).toBe(false);
+    expect(hasAuthoritativePlacementPolicy(noWorkers)).toBe(false);
+    expect(isAutomaticWorkerEnvironment(candidate(workerA, "linux"), noWorkers)).toBe(false);
+    expect(automaticWorkerEnvironmentIds([candidate(workerA, "linux")], noWorkers)).toEqual([]);
+
+    // The descriptor carries no production role, so without a named held
+    // identity there is no authoritative exclusion evidence: defer entirely.
+    const noHeld: OwnerPlacementPolicy = {
+      macbookEnvironmentId: macbook,
+      workerEnvironmentIds: [workerA],
+      heldEnvironmentIds: [],
+    };
+    expect(hasAuthoritativePlacementPolicy(noHeld)).toBe(false);
+    expect(isAutomaticWorkerEnvironment(candidate(workerA, "linux"), noHeld)).toBe(false);
   });
 
   it("lists worker ids in candidate order without duplicates", () => {

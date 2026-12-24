@@ -259,10 +259,12 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     const originalDraft = getDraftSession(draftId);
     const scope = mountedRoutingScope.current;
     if (!originalDraft || originalDraft.promotedTo || !scope) return null;
+    // Owner placement routes an unpinned fresh draft at send time too: the
+    // first pin is the routing decision, after which the host is stable.
     const shouldBalance =
       automaticEnvironment &&
-      originalDraft.loadBalancedEnvironmentId != null &&
-      !composerHasAttachments;
+      !composerHasAttachments &&
+      (originalDraft.loadBalancedEnvironmentId != null || ownerPlacementPolicy != null);
     if (
       !shouldBalance &&
       (!isGitRepo ||
@@ -309,6 +311,25 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         ? current
         : null;
     };
+    // Owner placement: a pinned host is rechecked at send, never reranked. A
+    // retry after acceptance must not silently move or double-start; if the
+    // pinned worker is no longer eligible the draft waits unsent, unchanged.
+    if (shouldBalance && ownerPlacementPolicy && originalDraft.loadBalancedEnvironmentId) {
+      const current = readCurrentRouting();
+      if (!current) return Promise.resolve(false);
+      const pinnedId = originalDraft.loadBalancedEnvironmentId;
+      if (
+        originalDraft.environmentId === pinnedId &&
+        current.loadBalancingCandidates.includes(pinnedId)
+      ) {
+        return Promise.resolve(true);
+      }
+      if (!current.loadBalancingCandidates.includes(pinnedId)) {
+        toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
+        return Promise.resolve(false);
+      }
+      // Pinned host still eligible but the draft is not on it: initial routing below.
+    }
     // A first send can beat the branch picker even when the machine is already chosen.
     if (!shouldBalance) {
       const { environmentId, projectId } = originalDraft;
@@ -415,6 +436,15 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     if (!target?.projectId) return;
     const draft = getDraftSession(draftId);
     if (!draft) return;
+    // Owner placement: once a draft is pinned to its worker, composing-time
+    // reranking stops — a retry rechecks that host at send instead of moving.
+    // Choosing Automatic workers again clears the pin and routes afresh.
+    if (
+      ownerPlacementPolicy &&
+      draft.loadBalancedEnvironmentId &&
+      draft.environmentId === draft.loadBalancedEnvironmentId
+    )
+      return;
     const projectRef = scopeProjectRef(target.environmentId, target.projectId);
     const base = worktreeBase(draft);
     carryFanoutSelections(draft, target.environmentId);

@@ -1603,24 +1603,30 @@ export default function ChatView(props: ChatViewProps) {
       activeProviderThreadId: serverThread?.activeProviderThreadId ?? null,
     });
   const machineLocked = workspaceLocked || hasSecuredKeys;
+  const ownerPlacementPolicy = useClientSettings((settings) => settings.ownerPlacementPolicy);
   // onEnvironmentChange only retargets an unsent draft. machineLocked alone does not
   // rule out a started thread: one whose machine is offline never loads its
   // messages, so it would otherwise be offered a machine picker that does nothing.
+  // Owner placement may offer its two choices even on a single-machine project.
   const canChangeEnvironment =
-    hasMultipleEnvironments && !machineLocked && draftId !== null && !draftThread?.promotedTo;
+    (hasMultipleEnvironments || ownerPlacementPolicy !== null) &&
+    !machineLocked &&
+    draftId !== null &&
+    !draftThread?.promotedTo;
 
   const loadBalancingSettings = useClientSettings((settings) => ({
     loadBalancingEnabled: settings.loadBalancingEnabled,
     loadBalancingWeights: settings.loadBalancingWeights,
   }));
-  const ownerPlacementPolicy = useClientSettings((settings) => settings.ownerPlacementPolicy);
   // Owner placement defaults fresh drafts to Automatic workers once configured,
-  // without the legacy generic balancing switch.
+  // without the legacy generic balancing switch — and without requiring
+  // multiple machines to exist: with zero ready workers the draft waits
+  // unsent instead of silently running on the local machine.
   const canAutoBalanceDraft = Boolean(
     draftId &&
     !machineLocked &&
-    canAutoBalanceEnvironments &&
-    (loadBalancingSettings.loadBalancingEnabled || ownerPlacementPolicy !== null),
+    ((canAutoBalanceEnvironments && loadBalancingSettings.loadBalancingEnabled) ||
+      (ownerPlacementPolicy !== null && !activeProjectIsScratch)),
   );
   const composerHasAttachments = useComposerDraftStore((store) => {
     if (!canAutoBalanceDraft) return false;
@@ -1635,28 +1641,49 @@ export default function ChatView(props: ChatViewProps) {
     (!draftThread?.branch || draftThread.environmentSelection === "auto") &&
     !draftThread?.worktreePath,
   );
-  // Owner placement offers exactly two choices: Automatic workers, plus the
-  // configured workstation when that exact enrolled identity reports darwin —
-  // from any client origin, never the browser's own primary machine. Drafts
-  // already owned elsewhere (manual, attachments, picked branch/worktree)
-  // keep the full machine list and their exact owner.
+  // Owner placement offers exactly two choices — for fresh automatic drafts
+  // AND after an explicit MacBook pick: Automatic workers, plus the configured
+  // workstation when that exact enrolled identity reports darwin, from any
+  // client origin, never the browser's own primary machine. When the
+  // registered workstation is unavailable for this project, the choice stays
+  // visible but disabled instead of being silently omitted. Drafts already
+  // owned elsewhere (historical manual worker, attachments, secured keys,
+  // picked branch/worktree) keep the full list and their exact owner.
+  const placementMacbookId =
+    ownerPlacementPolicy !== null
+      ? resolveMacbookEnvironmentId(
+          logicalProjectEnvironments.map((candidate) => ({
+            environmentId: candidate.environmentId,
+            os: environmentById.get(candidate.environmentId)?.serverConfig?.environment
+              .platform.os,
+          })),
+          ownerPlacementPolicy,
+        )
+      : null;
   const placementEnvironmentOptions =
-    ownerPlacementPolicy !== null && automaticEnvironment
+    ownerPlacementPolicy !== null &&
+    (automaticEnvironment ||
+      (draftThread?.environmentSelection === "manual" &&
+        placementMacbookId !== null &&
+        draftThread.environmentId === placementMacbookId))
       ? (() => {
-          const macbookId = resolveMacbookEnvironmentId(
-            logicalProjectEnvironments.map((candidate) => ({
-              environmentId: candidate.environmentId,
-              os: environmentById.get(candidate.environmentId)?.serverConfig?.environment
-                .platform.os,
-            })),
-            ownerPlacementPolicy,
-          );
-          const macbook = macbookId
+          const macbook = placementMacbookId
             ? logicalProjectEnvironments.find(
-                (candidate) => candidate.environmentId === macbookId,
+                (candidate) => candidate.environmentId === placementMacbookId,
               )
             : undefined;
-          return macbook ? [{ ...macbook, label: "MacBook" }] : [];
+          return macbook
+            ? [{ ...macbook, label: "MacBook" }]
+            : [
+                {
+                  environmentId: ownerPlacementPolicy.macbookEnvironmentId,
+                  projectId: null,
+                  label: "MacBook unavailable",
+                  isPrimary: false,
+                  machine: "laptop" as const,
+                  disabled: true,
+                },
+              ];
         })()
       : undefined;
   const referencedThreadContexts = useComposerDraftStore(
@@ -3724,6 +3751,7 @@ export default function ChatView(props: ChatViewProps) {
     openUsageLimits,
     clearUsageLimitsFor,
     needsLoadBalancing,
+    ownerPlacementPolicy,
     loadBalancing,
     refreshBeforeSend,
     readPendingEnvironmentChange,
@@ -4762,13 +4790,7 @@ export default function ChatView(props: ChatViewProps) {
                                   }
                                   environmentOptionsOverride={placementEnvironmentOptions}
                                   onAutoEnvironment={
-                                    draftId &&
-                                    !machineLocked &&
-                                    canAutoBalanceEnvironments &&
-                                    (loadBalancingSettings.loadBalancingEnabled ||
-                                      ownerPlacementPolicy !== null)
-                                      ? onAutoEnvironmentStable
-                                      : undefined
+                                    canAutoBalanceDraft ? onAutoEnvironmentStable : undefined
                                   }
                                   availableEnvironments={logicalProjectEnvironments}
                                   {...(isServerThread
@@ -4874,13 +4896,7 @@ export default function ChatView(props: ChatViewProps) {
                   }
                   environmentOptionsOverride={placementEnvironmentOptions}
                   onAutoEnvironment={
-                    draftId &&
-                    !machineLocked &&
-                    canAutoBalanceEnvironments &&
-                    (loadBalancingSettings.loadBalancingEnabled ||
-                      ownerPlacementPolicy !== null)
-                      ? onAutoEnvironmentStable
-                      : undefined
+                    canAutoBalanceDraft ? onAutoEnvironmentStable : undefined
                   }
                   {...(canChangeEnvironment
                     ? { onEnvironmentChange: onEnvironmentChangeStable }
