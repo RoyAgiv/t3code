@@ -159,3 +159,94 @@ it("pins from an open selector without selecting or jumping rows, then reorders 
   await trigger.click();
   await expect.poll(optionLabels).toEqual(["Studio", "This machine", "VPS"]);
 });
+
+const MACBOOK = EnvironmentId.make("env-macbook");
+const WORKER = EnvironmentId.make("env-worker");
+
+function PlacementHarness({
+  automatic,
+  onAutoEnvironment,
+  onEnvironmentChange,
+}: {
+  automatic: boolean;
+  onAutoEnvironment: () => void;
+  onEnvironmentChange: (environmentId: EnvironmentId) => void;
+}) {
+  // Owner placement narrows the offered machines to the configured workstation;
+  // the draft's current (worker) machine is not itself a placement choice.
+  const availableEnvironments: readonly EnvironmentOption[] = [
+    {
+      environmentId: MACBOOK,
+      projectId: ProjectId.make("project-macbook"),
+      label: "MacBook",
+      machine: "laptop",
+      isPrimary: false,
+    },
+  ];
+  return (
+    <BranchToolbarEnvironmentSelector
+      {...(automatic ? { autoEnvironmentLabel: "Automatic workers" } : {})}
+      autoEnvironmentItemLabel="Automatic workers"
+      onAutoEnvironment={onAutoEnvironment}
+      envLocked={false}
+      environmentId={WORKER}
+      availableEnvironments={availableEnvironments}
+      onEnvironmentChange={onEnvironmentChange}
+    />
+  );
+}
+
+it("offers exactly Automatic workers and MacBook under owner placement", async () => {
+  const onAutoEnvironment = vi.fn();
+  const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
+
+  await using screen = await render(
+    <PlacementHarness
+      automatic
+      onAutoEnvironment={onAutoEnvironment}
+      onEnvironmentChange={onEnvironmentChange}
+    />,
+    { router: false },
+  );
+
+  const trigger = screen.getByRole("combobox", { name: "Run on" });
+  await trigger.click();
+
+  const optionLabels = () =>
+    page
+      .getByRole("option")
+      .elements()
+      .map((element) => element.textContent?.trim());
+
+  await expect.poll(optionLabels).toEqual(["Automatic workers", "MacBook"]);
+
+  // Choosing MacBook routes by its exact enrolled identity, from any origin.
+  await page.getByRole("option", { name: "MacBook" }).click();
+  expect(onEnvironmentChange).toHaveBeenCalledWith(MACBOOK);
+  expect(onAutoEnvironment).not.toHaveBeenCalled();
+});
+
+it("names the automatic item Automatic workers while placed on MacBook", async () => {
+  const onAutoEnvironment = vi.fn();
+  const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
+
+  await using screen = await render(
+    <PlacementHarness
+      automatic={false}
+      onAutoEnvironment={onAutoEnvironment}
+      onEnvironmentChange={onEnvironmentChange}
+    />,
+    { router: false },
+  );
+
+  const trigger = screen.getByRole("combobox", { name: "Run on" });
+  await trigger.click();
+
+  const optionLabels = () =>
+    page
+      .getByRole("option")
+      .elements()
+      .map((element) => element.textContent?.trim());
+
+  await expect.poll(optionLabels).toEqual(["Automatic workers", "MacBook"]);
+});

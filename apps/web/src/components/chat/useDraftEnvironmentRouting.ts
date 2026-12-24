@@ -10,7 +10,14 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadContextRecord } from "@t3tools/contracts/composerContext";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import { type ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
+import {
+  resolveReportedProviderEnabled,
+  type OwnerPlacementPolicy,
+} from "@t3tools/contracts/settings";
+import {
+  automaticWorkerEnvironmentIds,
+  isAutomaticWorkerEnvironment,
+} from "@t3tools/client-runtime/placement-policy";
 import {
   scopedThreadKey,
   scopeProjectRef,
@@ -37,7 +44,11 @@ import { useLinkedEnvironments } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { DraftSessionState } from "../../composerDraftStore";
-import { environmentsReadingEveryThread, loadBalancingSendWarning } from "./composerSend.logic";
+import {
+  automaticWorkersSendWarning,
+  environmentsReadingEveryThread,
+  loadBalancingSendWarning,
+} from "./composerSend.logic";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { retargetDraftWorkspace } from "../../lib/retargetDraftWorkspace";
 import { trackPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
@@ -58,6 +69,8 @@ interface DraftEnvironmentRoutingInput {
   readonly loadBalancingSettings: {
     readonly loadBalancingWeights: Readonly<Record<string, number>>;
   };
+  /** Owner two-choice placement; null/absent keeps legacy generic balancing. */
+  readonly ownerPlacementPolicy?: OwnerPlacementPolicy | null;
   readonly referencedThreadContexts: ReadonlyArray<ThreadContextRecord>;
   readonly activeProviderInstanceId: ProviderInstanceId | null;
   readonly selectedProvider: ProviderDriverKind;
@@ -116,6 +129,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     environmentById,
     providersByEnvironment,
     loadBalancingSettings,
+    ownerPlacementPolicy,
     referencedThreadContexts,
     activeProviderInstanceId,
     selectedProvider,
@@ -168,7 +182,18 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
                   provider.status !== "error" &&
                   provider.auth.status !== "unauthenticated" &&
                   provider.availability !== "unavailable",
-              )
+              ) &&
+            // Owner placement: Automatic workers are only the authorized,
+            // positively classified linux machines — never the workstation,
+            // a held machine, or the client's primary by label or icon.
+            (!ownerPlacementPolicy ||
+              isAutomaticWorkerEnvironment(
+                {
+                  environmentId: candidate.environmentId,
+                  os: environment.serverConfig?.environment.platform.os,
+                },
+                ownerPlacementPolicy,
+              ))
           );
         })
         .toSorted((a, b) => {
@@ -316,16 +341,20 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       if (!target?.projectId) {
         toastManager.add({
           type: "warning",
-          ...loadBalancingSendWarning(
-            {
-              pending: false,
-              threadContexts: referencedThreadContexts,
-              candidateEnvironmentIds: loadBalancingCandidates,
-              draftEnvironmentId,
-              linkedEnvironments,
-            },
-            m,
-          ),
+          // Owner placement never falls back or pretends the send queued:
+          // the draft stays unsent and unchanged for the user to place by hand.
+          ...(ownerPlacementPolicy
+            ? automaticWorkersSendWarning(m)
+            : loadBalancingSendWarning(
+                {
+                  pending: false,
+                  threadContexts: referencedThreadContexts,
+                  candidateEnvironmentIds: loadBalancingCandidates,
+                  draftEnvironmentId,
+                  linkedEnvironments,
+                },
+                m,
+              )),
         });
         return false;
       }
@@ -483,12 +512,25 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     environmentChangeRef.current?.controller.abort();
     environmentChangeRef.current = null;
     setBusyEnvironmentChange(null);
+    const automaticWorkerIds = ownerPlacementPolicy
+      ? new Set(
+          automaticWorkerEnvironmentIds(
+            logicalProjectEnvironments.map((candidate) => ({
+              environmentId: candidate.environmentId,
+              os: environmentById.get(candidate.environmentId)?.serverConfig?.environment
+                .platform.os,
+            })),
+            ownerPlacementPolicy,
+          ),
+        )
+      : null;
     loadBalancing.refresh(
       logicalProjectEnvironments
-        .filter(
-          ({ environmentId }) =>
-            environmentById.get(environmentId)?.connection.phase === "connected",
-        )
+        .filter(({ environmentId }) => {
+          if (environmentById.get(environmentId)?.connection.phase !== "connected") return false;
+          if (!ownerPlacementPolicy) return true;
+          return automaticWorkerIds?.has(environmentId) === true;
+        })
         .map(({ environmentId }) => environmentId),
     );
     const draft = getDraftSession(draftId);
@@ -501,13 +543,21 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
   };
   const onAutoEnvironmentStable = useStableCallback(onAutoEnvironment);
   const autoEnvironmentLabel = automaticEnvironment
-    ? !needsLoadBalancing
-      ? gt`Auto balance`
-      : loadBalancing.pending
-        ? gt`Checking machines…`
-        : loadBalancing.failed
-          ? gt`Auto balance unavailable`
-          : gt`Auto balance`
+    ? ownerPlacementPolicy
+      ? !needsLoadBalancing
+        ? gt`Automatic workers`
+        : loadBalancing.pending
+          ? gt`Checking workers…`
+          : loadBalancing.failed
+            ? gt`Automatic workers unavailable`
+            : gt`Automatic workers`
+      : !needsLoadBalancing
+        ? gt`Auto balance`
+        : loadBalancing.pending
+          ? gt`Checking machines…`
+          : loadBalancing.failed
+            ? gt`Auto balance unavailable`
+            : gt`Auto balance`
     : undefined;
 
   const onEnvironmentChange = (nextEnvironmentId: EnvironmentId) => {

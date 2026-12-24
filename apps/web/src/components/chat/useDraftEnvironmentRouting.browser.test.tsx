@@ -17,7 +17,7 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import { createModelSelection } from "@t3tools/shared/model";
-import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+import { DEFAULT_UNIFIED_SETTINGS, type OwnerPlacementPolicy } from "@t3tools/contracts/settings";
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -765,4 +765,130 @@ it("keeps a remote base the user picked when Auto balance moves the draft to ano
     envMode: "worktree",
     branch: "origin/release/next",
   });
+});
+
+function withPlatformOs(
+  input: Parameters<typeof useDraftEnvironmentRouting>[0],
+  osById: ReadonlyMap<EnvironmentId, string>,
+) {
+  const environmentById = new Map(input.environmentById);
+  for (const [id, os] of osById) {
+    const presentation = environmentById.get(id)!;
+    environmentById.set(id, {
+      ...presentation,
+      serverConfig: {
+        environment: { platform: { os, arch: "x64" } },
+      } as unknown as EnvironmentPresentation["serverConfig"],
+    });
+  }
+  return { ...input, environmentById };
+}
+
+it("routes a fresh automatic draft only to authorized linux workers under owner placement", async () => {
+  const { a, b, draftId, input, store } = fanoutSetup();
+  // a is the configured darwin workstation; b is the only authorized worker.
+  const ownerPlacementPolicy: OwnerPlacementPolicy = {
+    macbookEnvironmentId: a,
+    workerEnvironmentIds: [b],
+    heldEnvironmentIds: [],
+  };
+  store.setDraftThreadContext(draftId, {
+    branch: "main",
+    envMode: "worktree",
+    workspaceExplicit: true,
+    environmentSelection: "auto",
+    loadBalancedEnvironmentId: a,
+  });
+  const prepared = vi.fn();
+  await using screen = await render(
+    <Harness
+      input={{
+        ...withPlatformOs(input, new Map([[a, "darwin"], [b, "linux"]])),
+        ownerPlacementPolicy,
+        draftThread: store.getDraftSession(draftId),
+      }}
+      onPrepared={prepared}
+    />,
+  );
+  await screen.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(true));
+  // The pre-send rerank sees only the worker — never the primary MacBook.
+  expect(resources.refreshSelection).toHaveBeenCalledWith([b]);
+  expect(store.getDraftSession(draftId)).toMatchObject({
+    environmentId: b,
+    environmentSelection: "auto",
+    loadBalancedEnvironmentId: b,
+  });
+  expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
+});
+
+it("leaves a draft unsent and unchanged when no automatic worker can take it", async () => {
+  const { a, b, draftId, input, store } = fanoutSetup();
+  // The only linux machine is held for production; the MacBook never auto-routes.
+  const ownerPlacementPolicy: OwnerPlacementPolicy = {
+    macbookEnvironmentId: a,
+    workerEnvironmentIds: [b],
+    heldEnvironmentIds: [b],
+  };
+  store.setDraftThreadContext(draftId, {
+    branch: "main",
+    envMode: "worktree",
+    workspaceExplicit: true,
+    environmentSelection: "auto",
+    loadBalancedEnvironmentId: a,
+  });
+  const prepared = vi.fn();
+  await using screen = await render(
+    <Harness
+      input={{
+        ...withPlatformOs(input, new Map([[a, "darwin"], [b, "linux"]])),
+        ownerPlacementPolicy,
+        draftThread: store.getDraftSession(draftId),
+      }}
+      onPrepared={prepared}
+    />,
+  );
+  await screen.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(false));
+  expect(resources.refreshSelection).toHaveBeenCalledWith([]);
+  // No local fallback and no false queued receipt: the draft is untouched.
+  expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
+  expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
+});
+
+it("keeps a historical manual draft on its exact machine under owner placement", async () => {
+  const { a, draftId, input, store } = fanoutSetup();
+  const ownerPlacementPolicy: OwnerPlacementPolicy = {
+    macbookEnvironmentId: a,
+    workerEnvironmentIds: [],
+    heldEnvironmentIds: [],
+  };
+  store.setDraftThreadContext(draftId, {
+    branch: "main",
+    envMode: "worktree",
+    workspaceExplicit: true,
+    environmentSelection: "manual",
+    loadBalancedEnvironmentId: null,
+  });
+  const prepared = vi.fn();
+  await using screen = await render(
+    <Harness
+      input={{
+        ...input,
+        automaticEnvironment: false,
+        ownerPlacementPolicy,
+        draftThread: store.getDraftSession(draftId),
+      }}
+      onPrepared={prepared}
+    />,
+  );
+  await screen.getByRole("button", { name: "Send" }).click();
+  expect(prepared).toHaveBeenCalledWith(null);
+  expect(resources.refreshSelection).not.toHaveBeenCalled();
+  expect(store.getDraftSession(draftId)).toMatchObject({
+    environmentId: a,
+    environmentSelection: "manual",
+    branch: "main",
+  });
+  expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
 });

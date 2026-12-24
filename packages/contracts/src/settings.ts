@@ -365,6 +365,23 @@ export const LoadBalancingWeights = Schema.Record(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
 );
 
+/**
+ * Owner-configured two-choice placement for new threads: fresh drafts start on
+ * "Automatic workers" and may be explicitly placed on the one configured
+ * workstation. IDs are stable enrollment identities set by the owner in
+ * settings, never baked into source. Absent means legacy generic routing.
+ */
+export const OwnerPlacementPolicy = Schema.Struct({
+  macbookEnvironmentId: EnvironmentId,
+  workerEnvironmentIds: Schema.Array(EnvironmentId).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  heldEnvironmentIds: Schema.Array(EnvironmentId).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+});
+export type OwnerPlacementPolicy = typeof OwnerPlacementPolicy.Type;
+
 export const DiffColorScheme = Schema.Literals(["red-green", "blue-orange"]);
 
 export const ChatWidth = Schema.Literals(["comfortable", "wide", "full"]);
@@ -483,6 +500,9 @@ export const ClientSettingsSchema = Schema.Struct({
   effortDisplay: EffortDisplay.pipe(Schema.withDecodingDefault(Effect.succeed("label" as const))),
   loadBalancingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   loadBalancingWeights: LoadBalancingWeights.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  ownerPlacementPolicy: Schema.NullOr(OwnerPlacementPolicy).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   appearanceContrast: AppearanceContrast.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_APPEARANCE_CONTRAST)),
   ),
