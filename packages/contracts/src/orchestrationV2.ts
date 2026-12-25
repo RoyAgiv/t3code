@@ -4775,7 +4775,8 @@ export const OrchestrationV2CreateWorkersInput = Schema.Struct({
   repoIdentity: TrimmedNonEmptyString,
   title: Schema.String,
   message: TrimmedNonEmptyString,
-  modelSelection: Schema.optionalKey(Schema.Unknown),
+  modelSelection: Schema.optionalKey(ModelSelection),
+  attachments: Schema.optionalKey(Schema.Array(Schema.Unknown)),
 });
 export type OrchestrationV2CreateWorkersInput = typeof OrchestrationV2CreateWorkersInput.Type;
 
@@ -4793,6 +4794,29 @@ export const OrchestrationV2WorkerReceipt = Schema.Struct({
   commandId: TrimmedNonEmptyString,
 });
 export type OrchestrationV2WorkerReceipt = typeof OrchestrationV2WorkerReceipt.Type;
+
+export const OrchestrationV2WorkersOutcome = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("accepted"),
+    receipt: OrchestrationV2WorkerReceipt,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("unavailable"),
+    commandId: TrimmedNonEmptyString,
+    reason: Schema.Literals(["not_provisioned", "no_eligible_workers", "not_started"]),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("uncertain"),
+    commandId: TrimmedNonEmptyString,
+    reason: Schema.Literals(["receipt_unknown", "pending"]),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("rejected"),
+    commandId: TrimmedNonEmptyString,
+    reason: Schema.Literals(["attachments_unsupported", "intent_conflict"]),
+  }),
+]);
+export type OrchestrationV2WorkersOutcome = typeof OrchestrationV2WorkersOutcome.Type;
 
 /**
  * The client's thread search, limited to `projectIds` when given (older servers ignore it). With
@@ -5423,11 +5447,11 @@ export const OrchestrationV2RpcSchemas = {
   },
   createWorkers: {
     input: OrchestrationV2CreateWorkersInput,
-    output: Schema.NullOr(OrchestrationV2WorkerReceipt),
+    output: OrchestrationV2WorkersOutcome,
   },
   workerReceipt: {
     input: OrchestrationV2WorkerReceiptInput,
-    output: Schema.NullOr(OrchestrationV2WorkerReceipt),
+    output: OrchestrationV2WorkersOutcome,
   },
   getOlderSettledThreads: {
     input: OrchestrationV2GetOlderSettledThreadsInput,

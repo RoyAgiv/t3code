@@ -3883,7 +3883,11 @@ const layerWsRpc = (
                       requiredScope: AuthOrchestrationOperateScope,
                     }),
                 })
-              : Effect.succeed(null),
+              : Effect.succeed({
+                  status: "unavailable" as const,
+                  commandId: input.commandId,
+                  reason: "not_provisioned" as const,
+                }),
           [ORCHESTRATION_V2_WS_METHODS.workerReceipt]: (input) =>
             workersGateway
               ? Effect.tryPromise({
@@ -3894,7 +3898,11 @@ const layerWsRpc = (
                       requiredScope: AuthOrchestrationReadScope,
                     }),
                 })
-              : Effect.succeed(null),
+              : Effect.succeed({
+                  status: "unavailable" as const,
+                  commandId: input.commandId,
+                  reason: "not_provisioned" as const,
+                }),
           [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
             Effect.annotateCurrentSpan({
               "orchestration_v2.command_id": input.commandId,
