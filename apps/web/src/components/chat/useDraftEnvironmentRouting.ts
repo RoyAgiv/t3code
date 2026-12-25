@@ -8,16 +8,20 @@ import { useScratchProject } from "../../hooks/useScratchProject";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadContextRecord } from "@t3tools/contracts/composerContext";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import { type ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   resolveReportedProviderEnabled,
   type OwnerPlacementPolicy,
 } from "@t3tools/contracts/settings";
+import { isAutomaticWorkerEnvironment } from "@t3tools/client-runtime/placement-policy";
 import {
-  automaticWorkerEnvironmentIds,
-  isAutomaticWorkerEnvironment,
-} from "@t3tools/client-runtime/placement-policy";
+  buildWorkersGatewayCreateInput,
+  sendWorkersGatewayCreate,
+  workersGatewayTransport,
+} from "@t3tools/client-runtime/workers-gateway";
 import {
   scopedThreadKey,
   scopeProjectRef,
@@ -72,6 +76,7 @@ interface DraftEnvironmentRoutingInput {
   };
   /** Owner two-choice placement; null/absent keeps legacy generic balancing. */
   readonly ownerPlacementPolicy?: OwnerPlacementPolicy | null;
+  readonly workersGatewayModelSelection?: ModelSelection | null;
   readonly referencedThreadContexts: ReadonlyArray<ThreadContextRecord>;
   readonly activeProviderInstanceId: ProviderInstanceId | null;
   readonly selectedProvider: ProviderDriverKind;
@@ -131,6 +136,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     providersByEnvironment,
     loadBalancingSettings,
     ownerPlacementPolicy,
+    workersGatewayModelSelection,
     referencedThreadContexts,
     activeProviderInstanceId,
     selectedProvider,
@@ -152,8 +158,11 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
   const readRefs = useAtomCommand(vcsEnvironment.readRefs, { reportFailure: false });
   const { openScratchProject } = useScratchProject();
   const balancedId = draftThread?.loadBalancedEnvironmentId;
+  // Owner placement never ranks locally: the gateway ingress ranks at send,
+  // so composing-time load balancing (and its pinning effect) stays inert.
   const needsLoadBalancing =
     automaticEnvironment &&
+    !ownerPlacementPolicy &&
     (!balancedId ||
       (!composerHasAttachments &&
         !draftThread?.promotedTo &&
@@ -261,6 +270,43 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     return result._tag === "Success" ? resolveDefaultWorktreeBaseBranch(result.value.refs) : null;
   };
   const readWorktreeBaseStable = useStableCallback(readWorktreeBase);
+  // Hostless Workers ingress: candidates are the already-eligible admitted
+  // workers; the ingress ranks them and returns an immutable mapping. Any
+  // missing transport, identity, candidate, or rejection fails closed.
+  const routeViaWorkersGateway = async (draft: DraftSessionState) => {
+    if (!ownerPlacementPolicy || !draftId || !workersGatewayTransport()) return null;
+    const project = allProjects.find(
+      (candidate) =>
+        candidate.environmentId === draft.environmentId && candidate.id === draft.projectId,
+    );
+    if (!project) return null;
+    const candidateIds = new Set(loadBalancingCandidates);
+    const candidates = logicalProjectEnvironments.flatMap((candidate) =>
+      candidate.projectId !== null && candidateIds.has(candidate.environmentId)
+        ? [
+            {
+              host: environmentById.get(candidate.environmentId)?.label ?? candidate.label,
+              environmentId: candidate.environmentId,
+              projectId: candidate.projectId,
+            },
+          ]
+        : [],
+    );
+    const input = buildWorkersGatewayCreateInput({
+      commandId: draftId,
+      logicalProjectId: deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings),
+      repoIdentity: project.repositoryIdentity
+        ? repositoryGroupingKeyOf(project.repositoryIdentity)
+        : null,
+      candidates,
+      title: project.title,
+      message: getComposerDraft(draftId)?.prompt ?? "",
+      modelSelection: workersGatewayModelSelection ?? undefined,
+    });
+    if (!input) return null;
+    const result = await sendWorkersGatewayCreate(input);
+    return result.ok ? result.mapping : null;
+  };
   const refreshBeforeSend = (isGitRepo = true) => {
     if (!draftId || !draftThread || draftThread.promotedTo) return null;
     const originalDraft = getDraftSession(draftId);
@@ -318,49 +364,9 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         ? current
         : null;
     };
-    // Owner placement: a pinned host is rechecked at send, never reranked. A
-    // retry after acceptance must not silently move or double-start; if the
-    // pinned worker is no longer eligible the draft waits unsent, unchanged.
-    if (shouldBalance && ownerPlacementPolicy && originalDraft.loadBalancedEnvironmentId) {
-      const current = readCurrentRouting();
-      if (!current) return Promise.resolve(false);
-      const pinnedId = originalDraft.loadBalancedEnvironmentId;
-      if (
-        originalDraft.environmentId === pinnedId &&
-        current.loadBalancingCandidates.includes(pinnedId)
-      ) {
-        return Promise.resolve(true);
-      }
-      if (!current.loadBalancingCandidates.includes(pinnedId)) {
-        toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
-        return Promise.resolve(false);
-      }
-      // Pinned host still eligible but the draft is not on it: initial routing below.
-    }
-    // A first send can beat the branch picker even when the machine is already chosen.
-    if (!shouldBalance) {
-      const { environmentId, projectId } = originalDraft;
-      const cwd = readProject(scopeProjectRef(environmentId, projectId))?.workspaceRoot;
-      if (!cwd) return null;
-      return readInitialBranchRefs(environmentId, cwd).then((refs): boolean | "changed" => {
-        if (!readCurrentRouting()) return "changed";
-        const branch = resolveDefaultWorktreeBaseBranch(refs);
-        const currentBranch = getDraftSession(draftId)?.branch;
-        // A failed or empty lookup cannot contradict a base the user has already picked.
-        if (currentBranch != null)
-          return branch === null || currentBranch === branch ? true : "changed";
-        if (branch !== null) {
-          flushSync(() =>
-            setDraftThreadContext(draftId, {
-              branch,
-              environmentSelection: originalDraft.environmentSelection ?? "auto",
-            }),
-          );
-        }
-        return true;
-      });
-    }
-    return loadBalancing.refreshSelection(loadBalancingCandidates).then(async (environmentId) => {
+    const applyRoutedEnvironment = async (
+      environmentId: EnvironmentId | null,
+    ): Promise<boolean> => {
       const current = readCurrentRouting();
       if (!current) return false;
       const target = current.input.logicalProjectEnvironments.find(
@@ -403,7 +409,6 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         )
       )
         return false;
-
       if (
         ownerPlacementPolicy &&
         workersReservationLedger.bind(draftId, target.environmentId) !== target.environmentId
@@ -421,7 +426,64 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         }),
       );
       return true;
-    });
+    };
+    // Owner placement: a pinned host is rechecked at send, never reranked. A
+    // retry after acceptance must not silently move or double-start; if the
+    // pinned worker is no longer eligible the draft waits unsent, unchanged.
+    if (shouldBalance && ownerPlacementPolicy && originalDraft.loadBalancedEnvironmentId) {
+      const current = readCurrentRouting();
+      if (!current) return Promise.resolve(false);
+      const pinnedId = originalDraft.loadBalancedEnvironmentId;
+      if (
+        originalDraft.environmentId === pinnedId &&
+        current.loadBalancingCandidates.includes(pinnedId)
+      ) {
+        return Promise.resolve(true);
+      }
+      toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
+      return Promise.resolve(false);
+    }
+    // Owner placement ranks only at the gateway ingress: accept its immutable
+    // mapping or wait unsent — never rank locally or fall back to this host.
+    if (shouldBalance && ownerPlacementPolicy) {
+      return (async () => {
+        const mapping = await routeViaWorkersGateway(originalDraft);
+        const routed = mapping
+          ? logicalProjectEnvironments.find(
+              (candidate) => candidate.environmentId === mapping.environmentId,
+            )
+          : undefined;
+        if (!mapping || !routed || routed.projectId !== mapping.projectId) {
+          toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
+          return false;
+        }
+        return applyRoutedEnvironment(mapping.environmentId as EnvironmentId);
+      })();
+    }
+    // A first send can beat the branch picker even when the machine is already chosen.
+    if (!shouldBalance) {
+      const { environmentId, projectId } = originalDraft;
+      const cwd = readProject(scopeProjectRef(environmentId, projectId))?.workspaceRoot;
+      if (!cwd) return null;
+      return readInitialBranchRefs(environmentId, cwd).then((refs): boolean | "changed" => {
+        if (!readCurrentRouting()) return "changed";
+        const branch = resolveDefaultWorktreeBaseBranch(refs);
+        const currentBranch = getDraftSession(draftId)?.branch;
+        // A failed or empty lookup cannot contradict a base the user has already picked.
+        if (currentBranch != null)
+          return branch === null || currentBranch === branch ? true : "changed";
+        if (branch !== null) {
+          flushSync(() =>
+            setDraftThreadContext(draftId, {
+              branch,
+              environmentSelection: originalDraft.environmentSelection ?? "auto",
+            }),
+          );
+        }
+        return true;
+      });
+    }
+    return loadBalancing.refreshSelection(loadBalancingCandidates).then(applyRoutedEnvironment);
   };
   const environmentChangeScope = `${draftId ?? ""}:${activeProjectKey ?? ""}`;
   // The busy state belongs to the request that set it, so an older request settling late
@@ -448,20 +510,6 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     if (!target?.projectId) return;
     const draft = getDraftSession(draftId);
     if (!draft) return;
-    // Owner placement: once a draft is pinned to its worker, composing-time
-    // reranking stops — a retry rechecks that host at send instead of moving.
-    // Choosing Automatic workers again clears the pin and routes afresh.
-    if (
-      ownerPlacementPolicy &&
-      draft.loadBalancedEnvironmentId &&
-      draft.environmentId === draft.loadBalancedEnvironmentId
-    )
-      return;
-    if (
-      ownerPlacementPolicy &&
-      workersReservationLedger.bind(draftId, target.environmentId) !== target.environmentId
-    )
-      return;
     const projectRef = scopeProjectRef(target.environmentId, target.projectId);
     const base = worktreeBase(draft);
     carryFanoutSelections(draft, target.environmentId);
@@ -510,7 +558,6 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     isEnvironmentChanging,
     draftId,
     logicalProjectEnvironments,
-    ownerPlacementPolicy,
     sendInFlightRef,
     getDraftSession,
     setDraftThreadContext,
@@ -561,28 +608,18 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     environmentChangeRef.current = null;
     setBusyEnvironmentChange(null);
     // An explicit re-pick is the one deliberate rerank: free the old pin first.
+    // Under owner placement the gateway ranks at send, so no local refresh.
     if (ownerPlacementPolicy) workersReservationLedger.release(draftId);
-    const automaticWorkerIds = ownerPlacementPolicy
-      ? new Set(
-          automaticWorkerEnvironmentIds(
-            logicalProjectEnvironments.map((candidate) => ({
-              environmentId: candidate.environmentId,
-              os: environmentById.get(candidate.environmentId)?.serverConfig?.environment.platform
-                .os,
-            })),
-            ownerPlacementPolicy,
-          ),
-        )
-      : null;
-    loadBalancing.refresh(
-      logicalProjectEnvironments
-        .filter(({ environmentId }) => {
-          if (environmentById.get(environmentId)?.connection.phase !== "connected") return false;
-          if (!ownerPlacementPolicy) return true;
-          return automaticWorkerIds?.has(environmentId) === true;
-        })
-        .map(({ environmentId }) => environmentId),
-    );
+    if (!ownerPlacementPolicy) {
+      loadBalancing.refresh(
+        logicalProjectEnvironments
+          .filter(
+            ({ environmentId }) =>
+              environmentById.get(environmentId)?.connection.phase === "connected",
+          )
+          .map(({ environmentId }) => environmentId),
+      );
+    }
     const draft = getDraftSession(draftId);
     setDraftThreadContext(draftId, {
       environmentSelection: "auto",

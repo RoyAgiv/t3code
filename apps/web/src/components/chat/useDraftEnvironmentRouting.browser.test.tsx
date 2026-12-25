@@ -24,6 +24,10 @@ import { expect, it, vi } from "vite-plus/test";
 import { act, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { workersReservationLedger } from "../../state/workersReservations";
+import {
+  registerWorkersGatewayTransport,
+  type WorkersGatewayCreateInput,
+} from "@t3tools/client-runtime/workers-gateway";
 import { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
 import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
@@ -785,7 +789,21 @@ function withPlatformOs(
   return { ...input, environmentById };
 }
 
-it("pins a fresh automatic draft to the authorized linux worker and sends without reranking", async () => {
+function withRepoIdentity() {
+  resources.projects = resources.projects.map((project) => ({
+    ...project,
+    repositoryIdentity: {
+      canonicalKey: "github.com/example/repo",
+      locator: {
+        source: "git-remote" as const,
+        remoteName: "origin",
+        remoteUrl: "https://github.com/example/repo.git",
+      },
+    } as EnvironmentProject["repositoryIdentity"],
+  }));
+}
+
+it("leaves a fresh policy draft unsent when no workers gateway transport is registered", async () => {
   const { a, b, draftId, input, store } = fanoutSetup();
   // a is the configured darwin workstation; b is the only admitted worker.
   const ownerPlacementPolicy: OwnerPlacementPolicy = {
@@ -818,23 +836,21 @@ it("pins a fresh automatic draft to the authorized linux worker and sends withou
       onPrepared={prepared}
     />,
   );
-  await vi.waitFor(() =>
-    expect(store.getDraftSession(draftId)).toMatchObject({
-      environmentId: b,
-      environmentSelection: "auto",
-      loadBalancedEnvironmentId: b,
-    }),
-  );
-  // Acceptance binds the stable command to its worker before any send.
-  expect(workersReservationLedger.boundEnvironmentId(draftId)).toBe(b);
+  registerWorkersGatewayTransport(null);
   await screen.getByRole("button", { name: "Send" }).click();
-  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(true));
-  // The pin is stable: sending rechecks it instead of reranking to a new host.
+  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(false));
+  // Fail-closed: no local ranking, no fallback host, draft untouched.
   expect(resources.refreshSelection).not.toHaveBeenCalled();
+  expect(workersReservationLedger.boundEnvironmentId(draftId)).toBeNull();
+  expect(store.getDraftSession(draftId)).toMatchObject({
+    environmentId: a,
+    environmentSelection: "auto",
+    loadBalancedEnvironmentId: null,
+  });
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
 });
 
-it("does not rerank a pinned draft when its worker becomes ineligible", async () => {
+it("accepts the gateway mapping once and replays the pinned destination on retry", async () => {
   const { a, b, draftId, input, store } = fanoutSetup();
   const ownerPlacementPolicy: OwnerPlacementPolicy = {
     macbookEnvironmentId: a,
@@ -860,20 +876,50 @@ it("does not rerank a pinned draft when its worker becomes ineligible", async ()
     ownerPlacementPolicy,
     draftThread: store.getDraftSession(draftId),
   };
+  withRepoIdentity();
+  const calls: WorkersGatewayCreateInput[] = [];
+  registerWorkersGatewayTransport({
+    send: async (gatewayInput) => {
+      calls.push(gatewayInput);
+      return {
+        Command_Id: gatewayInput.Command_Id,
+        Environment_Id: b,
+        Native_Project_Id: input.draftThread!.projectId,
+      };
+    },
+  });
   const prepared = vi.fn();
   await using screen = await render(<Harness input={routed} onPrepared={prepared} />);
-  await vi.waitFor(() => expect(store.getDraftSession(draftId)?.loadBalancedEnvironmentId).toBe(b));
-  await screen.rerender(<Harness input={withOfflineMachine(routed, b)} onPrepared={prepared} />);
   await screen.getByRole("button", { name: "Send" }).click();
-  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(false));
-  // Still pinned to the same host, unsent — never silently moved or restarted.
-  expect(workersReservationLedger.boundEnvironmentId(draftId)).toBe(b);
-  expect(resources.refreshSelection).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(true));
   expect(store.getDraftSession(draftId)).toMatchObject({
     environmentId: b,
+    environmentSelection: "auto",
     loadBalancedEnvironmentId: b,
   });
+  expect(workersReservationLedger.boundEnvironmentId(draftId)).toBe(b);
+  expect(resources.refreshSelection).not.toHaveBeenCalled();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({
+    Action: "create",
+    Command_Id: draftId,
+    Workers: {
+      Repo_Identity: "github.com/example/repo",
+      Candidates: [
+        {
+          Environment_Id: b,
+          Native_Project_Id: input.draftThread!.projectId,
+        },
+      ],
+    },
+  });
+  expect(calls[0]).not.toHaveProperty("Host");
+  // Retry replays the accepted pin: no second ingress send, no rerank.
+  await screen.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(prepared).toHaveBeenCalledTimes(2));
+  expect(calls).toHaveLength(1);
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
+  registerWorkersGatewayTransport(null);
 });
 
 it("leaves a draft unsent and unchanged when no automatic worker can take it", async () => {
@@ -910,7 +956,7 @@ it("leaves a draft unsent and unchanged when no automatic worker can take it", a
   );
   await screen.getByRole("button", { name: "Send" }).click();
   await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(false));
-  expect(resources.refreshSelection).toHaveBeenCalledWith([]);
+  expect(resources.refreshSelection).not.toHaveBeenCalled();
   // No local fallback and no false queued receipt: the draft is untouched.
   expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
