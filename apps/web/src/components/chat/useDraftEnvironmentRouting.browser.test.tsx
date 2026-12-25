@@ -850,7 +850,7 @@ it("leaves a fresh policy draft unsent when no workers gateway transport is regi
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
 });
 
-it("accepts the gateway mapping once and replays the pinned destination on retry", async () => {
+it("never dispatches through the gateway until Thread_Id adoption is wired", async () => {
   const { a, b, draftId, input, store } = fanoutSetup();
   const ownerPlacementPolicy: OwnerPlacementPolicy = {
     macbookEnvironmentId: a,
@@ -878,46 +878,36 @@ it("accepts the gateway mapping once and replays the pinned destination on retry
   };
   withRepoIdentity();
   const calls: WorkersGatewayCreateInput[] = [];
+  // Even a registered transport must not dispatch yet: gateway create itself
+  // launches the thread, and adopting its Thread_Id is not wired — sending
+  // through the composer afterwards would double-launch.
   registerWorkersGatewayTransport({
     send: async (gatewayInput) => {
       calls.push(gatewayInput);
       return {
+        Action: "create",
+        Status: "created",
+        Mutation_Performed: true,
         Command_Id: gatewayInput.Command_Id,
+        Host: "machine-b",
         Environment_Id: b,
-        Native_Project_Id: input.draftThread!.projectId,
+        Project_Id: input.draftThread!.projectId,
+        Thread_Id: "thread-1",
       };
     },
   });
   const prepared = vi.fn();
   await using screen = await render(<Harness input={routed} onPrepared={prepared} />);
   await screen.getByRole("button", { name: "Send" }).click();
-  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(true));
-  expect(store.getDraftSession(draftId)).toMatchObject({
-    environmentId: b,
-    environmentSelection: "auto",
-    loadBalancedEnvironmentId: b,
-  });
-  expect(workersReservationLedger.boundEnvironmentId(draftId)).toBe(b);
+  await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(false));
+  expect(calls).toHaveLength(0);
   expect(resources.refreshSelection).not.toHaveBeenCalled();
-  expect(calls).toHaveLength(1);
-  expect(calls[0]).toMatchObject({
-    Action: "create",
-    Command_Id: draftId,
-    Workers: {
-      Repo_Identity: "github.com/example/repo",
-      Candidates: [
-        {
-          Environment_Id: b,
-          Native_Project_Id: input.draftThread!.projectId,
-        },
-      ],
-    },
+  expect(workersReservationLedger.boundEnvironmentId(draftId)).toBeNull();
+  expect(store.getDraftSession(draftId)).toMatchObject({
+    environmentId: a,
+    environmentSelection: "auto",
+    loadBalancedEnvironmentId: null,
   });
-  expect(calls[0]).not.toHaveProperty("Host");
-  // Retry replays the accepted pin: no second ingress send, no rerank.
-  await screen.getByRole("button", { name: "Send" }).click();
-  await vi.waitFor(() => expect(prepared).toHaveBeenCalledTimes(2));
-  expect(calls).toHaveLength(1);
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
   registerWorkersGatewayTransport(null);
 });

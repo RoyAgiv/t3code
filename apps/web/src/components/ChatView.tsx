@@ -2292,9 +2292,6 @@ export default function ChatView(props: ChatViewProps) {
     providersByEnvironment,
     loadBalancingSettings,
     ownerPlacementPolicy,
-    workersGatewayModelSelection: composerModelSelectionApplies
-      ? composerSelectedModelSelection
-      : null,
     referencedThreadContexts,
     activeProviderInstanceId,
     selectedProvider,

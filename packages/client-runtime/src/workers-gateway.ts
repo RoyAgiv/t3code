@@ -26,9 +26,10 @@ export interface WorkersGatewayCreateInput {
 }
 
 export interface WorkersGatewayMapping {
+  readonly host: string;
   readonly environmentId: string;
   readonly projectId: string;
-  readonly threadId?: string;
+  readonly threadId: string;
 }
 
 /** Host-registered trusted transport. Implementations own auth and endpoints. */
@@ -44,7 +45,9 @@ export type WorkersGatewayResult =
     };
 
 export interface WorkersGatewayCandidate {
+  /** Trusted registered host identity — never a display label or icon kind. */
   readonly host: string;
+  readonly hostTrusted: boolean;
   readonly environmentId: string;
   readonly projectId: string;
 }
@@ -62,8 +65,8 @@ export function workersGatewayTransport(): WorkersGatewayTransport | null {
 
 /**
  * Build the exact hostless create input, or null when evidence is missing
- * (no logical project, repo identity, candidates, or message). Never emits
- * top-level Host/Project_Id/Scratch/Workspace_Root fields.
+ * (no logical project, repo identity, trusted-host candidates, or message).
+ * Never emits top-level Host/Project_Id/Scratch/Workspace_Root fields.
  */
 export function buildWorkersGatewayCreateInput(args: {
   readonly commandId: string;
@@ -79,6 +82,7 @@ export function buildWorkersGatewayCreateInput(args: {
     !args.logicalProjectId ||
     !args.repoIdentity ||
     args.candidates.length === 0 ||
+    args.candidates.some((candidate) => !candidate.hostTrusted || !candidate.host) ||
     !args.message.trim()
   )
     return null;
@@ -102,25 +106,35 @@ export function buildWorkersGatewayCreateInput(args: {
   };
 }
 
-/** Validate a raw ingress response into an immutable mapping, or null. */
+/**
+ * Validate a raw create receipt, or null when uncertain. Requires the exact
+ * created receipt whose Host+Environment+Project triple matches a candidate.
+ */
 export function validateWorkersGatewayAccepted(
   raw: unknown,
   commandId: string,
+  submitted: ReadonlyArray<WorkersGatewayCandidateInput>,
 ): WorkersGatewayMapping | null {
   if (typeof raw !== "object" || raw === null) return null;
   const record = raw as Record<string, unknown>;
+  if (record.Action !== "create" || record.Status !== "created") return null;
+  if (record.Mutation_Performed !== true || record.Command_Id !== commandId) return null;
+  const host = record.Host;
   const environmentId = record.Environment_Id;
-  const projectId = record.Native_Project_Id;
+  const projectId = record.Project_Id;
+  const threadId = record.Thread_Id;
+  if (typeof host !== "string" || !host) return null;
   if (typeof environmentId !== "string" || !environmentId) return null;
   if (typeof projectId !== "string" || !projectId) return null;
-  if (record.Command_Id !== undefined && record.Command_Id !== commandId) return null;
-  const threadId = record.Thread_Id;
-  if (threadId !== undefined && (typeof threadId !== "string" || !threadId)) return null;
-  return {
-    environmentId,
-    projectId,
-    ...(typeof threadId === "string" ? { threadId } : {}),
-  };
+  if (typeof threadId !== "string" || !threadId) return null;
+  const matched = submitted.some(
+    (candidate) =>
+      candidate.Host === host &&
+      candidate.Environment_Id === environmentId &&
+      candidate.Native_Project_Id === projectId,
+  );
+  if (!matched) return null;
+  return { host, environmentId, projectId, threadId };
 }
 
 /**
@@ -139,7 +153,7 @@ export async function sendWorkersGatewayCreate(
   } catch {
     return { ok: false, reason: "rejected" };
   }
-  const mapping = validateWorkersGatewayAccepted(raw, input.Command_Id);
+  const mapping = validateWorkersGatewayAccepted(raw, input.Command_Id, input.Workers.Candidates);
   if (!mapping) return { ok: false, reason: "invalid_response" };
   return { ok: true, mapping };
 }

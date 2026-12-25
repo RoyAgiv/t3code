@@ -13,8 +13,8 @@ const baseArgs = {
   logicalProjectId: "github.com/example/repo",
   repoIdentity: "github.com/example/repo",
   candidates: [
-    { host: "worker-a", environmentId: "env-a", projectId: "project-a" },
-    { host: "worker-b", environmentId: "env-b", projectId: "project-b" },
+    { host: "worker-a", hostTrusted: true, environmentId: "env-a", projectId: "project-a" },
+    { host: "worker-b", hostTrusted: true, environmentId: "env-b", projectId: "project-b" },
   ],
   title: "Project",
   message: "Hello workers",
@@ -54,6 +54,15 @@ describe("workers gateway input", () => {
     expect(buildWorkersGatewayCreateInput({ ...baseArgs, candidates: [] })).toBeNull();
     expect(buildWorkersGatewayCreateInput({ ...baseArgs, message: "  " })).toBeNull();
     expect(buildWorkersGatewayCreateInput({ ...baseArgs, commandId: "" })).toBeNull();
+    // Display-label hosts are never trusted registered identities.
+    expect(
+      buildWorkersGatewayCreateInput({
+        ...baseArgs,
+        candidates: [
+          { host: "worker-a", hostTrusted: false, environmentId: "env-a", projectId: "project-a" },
+        ],
+      }),
+    ).toBeNull();
   });
 
   it("omits Model_Selection when none was selected", () => {
@@ -74,16 +83,27 @@ describe("workers gateway send", () => {
   });
 
   it("accepts only a validated immutable mapping echoing the command", async () => {
-    const send = vi.fn(async () => ({
+    const receipt = {
+      Action: "create",
+      Status: "created",
+      Mutation_Performed: true,
       Command_Id: "command-1",
+      Host: "worker-b",
       Environment_Id: "env-b",
-      Native_Project_Id: "project-b",
+      Project_Id: "project-b",
       Thread_Id: "thread-1",
-    }));
+      Run_Id: "run-1",
+    };
+    const send = vi.fn(async () => receipt);
     registerWorkersGatewayTransport({ send });
     await expect(sendWorkersGatewayCreate(input)).resolves.toEqual({
       ok: true,
-      mapping: { environmentId: "env-b", projectId: "project-b", threadId: "thread-1" },
+      mapping: {
+        host: "worker-b",
+        environmentId: "env-b",
+        projectId: "project-b",
+        threadId: "thread-1",
+      },
     });
     expect(send).toHaveBeenCalledWith(input);
   });
@@ -109,13 +129,42 @@ describe("workers gateway send", () => {
   });
 
   it("validates accepted mappings strictly", () => {
-    expect(validateWorkersGatewayAccepted(null, "command-1")).toBeNull();
-    expect(validateWorkersGatewayAccepted({ Environment_Id: "env-b" }, "command-1")).toBeNull();
+    const candidates = input.Workers.Candidates;
+    const receipt = {
+      Action: "create",
+      Status: "created",
+      Mutation_Performed: true,
+      Command_Id: "command-1",
+      Host: "worker-b",
+      Environment_Id: "env-b",
+      Project_Id: "project-b",
+      Thread_Id: "thread-1",
+    };
+    expect(validateWorkersGatewayAccepted(null, "command-1", candidates)).toBeNull();
+    expect(
+      validateWorkersGatewayAccepted({ Environment_Id: "env-b" }, "command-1", candidates),
+    ).toBeNull();
+    expect(
+      validateWorkersGatewayAccepted({ ...receipt, Status: "pending" }, "command-1", candidates),
+    ).toBeNull();
     expect(
       validateWorkersGatewayAccepted(
-        { Environment_Id: "env-b", Native_Project_Id: "project-b", Command_Id: "command-1" },
+        { ...receipt, Mutation_Performed: false },
         "command-1",
+        candidates,
       ),
-    ).toEqual({ environmentId: "env-b", projectId: "project-b" });
+    ).toBeNull();
+    // Triple must match a submitted candidate exactly.
+    expect(
+      validateWorkersGatewayAccepted({ ...receipt, Host: "other" }, "command-1", candidates),
+    ).toBeNull();
+    const { Project_Id: _projectId, ...withoutProject } = receipt;
+    expect(validateWorkersGatewayAccepted(withoutProject, "command-1", candidates)).toBeNull();
+    expect(validateWorkersGatewayAccepted(receipt, "command-1", candidates)).toEqual({
+      host: "worker-b",
+      environmentId: "env-b",
+      projectId: "project-b",
+      threadId: "thread-1",
+    });
   });
 });

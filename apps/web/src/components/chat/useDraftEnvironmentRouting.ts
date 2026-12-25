@@ -8,8 +8,6 @@ import { useScratchProject } from "../../hooks/useScratchProject";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadContextRecord } from "@t3tools/contracts/composerContext";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import { type ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -17,11 +15,6 @@ import {
   type OwnerPlacementPolicy,
 } from "@t3tools/contracts/settings";
 import { isAutomaticWorkerEnvironment } from "@t3tools/client-runtime/placement-policy";
-import {
-  buildWorkersGatewayCreateInput,
-  sendWorkersGatewayCreate,
-  workersGatewayTransport,
-} from "@t3tools/client-runtime/workers-gateway";
 import {
   scopedThreadKey,
   scopeProjectRef,
@@ -76,7 +69,6 @@ interface DraftEnvironmentRoutingInput {
   };
   /** Owner two-choice placement; null/absent keeps legacy generic balancing. */
   readonly ownerPlacementPolicy?: OwnerPlacementPolicy | null;
-  readonly workersGatewayModelSelection?: ModelSelection | null;
   readonly referencedThreadContexts: ReadonlyArray<ThreadContextRecord>;
   readonly activeProviderInstanceId: ProviderInstanceId | null;
   readonly selectedProvider: ProviderDriverKind;
@@ -136,7 +128,6 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     providersByEnvironment,
     loadBalancingSettings,
     ownerPlacementPolicy,
-    workersGatewayModelSelection,
     referencedThreadContexts,
     activeProviderInstanceId,
     selectedProvider,
@@ -270,43 +261,6 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     return result._tag === "Success" ? resolveDefaultWorktreeBaseBranch(result.value.refs) : null;
   };
   const readWorktreeBaseStable = useStableCallback(readWorktreeBase);
-  // Hostless Workers ingress: candidates are the already-eligible admitted
-  // workers; the ingress ranks them and returns an immutable mapping. Any
-  // missing transport, identity, candidate, or rejection fails closed.
-  const routeViaWorkersGateway = async (draft: DraftSessionState) => {
-    if (!ownerPlacementPolicy || !draftId || !workersGatewayTransport()) return null;
-    const project = allProjects.find(
-      (candidate) =>
-        candidate.environmentId === draft.environmentId && candidate.id === draft.projectId,
-    );
-    if (!project) return null;
-    const candidateIds = new Set(loadBalancingCandidates);
-    const candidates = logicalProjectEnvironments.flatMap((candidate) =>
-      candidate.projectId !== null && candidateIds.has(candidate.environmentId)
-        ? [
-            {
-              host: environmentById.get(candidate.environmentId)?.label ?? candidate.label,
-              environmentId: candidate.environmentId,
-              projectId: candidate.projectId,
-            },
-          ]
-        : [],
-    );
-    const input = buildWorkersGatewayCreateInput({
-      commandId: draftId,
-      logicalProjectId: deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings),
-      repoIdentity: project.repositoryIdentity
-        ? repositoryGroupingKeyOf(project.repositoryIdentity)
-        : null,
-      candidates,
-      title: project.title,
-      message: getComposerDraft(draftId)?.prompt ?? "",
-      modelSelection: workersGatewayModelSelection ?? undefined,
-    });
-    if (!input) return null;
-    const result = await sendWorkersGatewayCreate(input);
-    return result.ok ? result.mapping : null;
-  };
   const refreshBeforeSend = (isGitRepo = true) => {
     if (!draftId || !draftThread || draftThread.promotedTo) return null;
     const originalDraft = getDraftSession(draftId);
@@ -443,22 +397,12 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
       return Promise.resolve(false);
     }
-    // Owner placement ranks only at the gateway ingress: accept its immutable
-    // mapping or wait unsent — never rank locally or fall back to this host.
+    // Gateway create dispatches server-side; adopting its Thread_Id instead
+    // of composer-sending is not wired yet, so dispatch stays disabled and
+    // the draft waits unsent (same Command_Id preserved for a future retry).
     if (shouldBalance && ownerPlacementPolicy) {
-      return (async () => {
-        const mapping = await routeViaWorkersGateway(originalDraft);
-        const routed = mapping
-          ? logicalProjectEnvironments.find(
-              (candidate) => candidate.environmentId === mapping.environmentId,
-            )
-          : undefined;
-        if (!mapping || !routed || routed.projectId !== mapping.projectId) {
-          toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
-          return false;
-        }
-        return applyRoutedEnvironment(mapping.environmentId as EnvironmentId);
-      })();
+      toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
+      return Promise.resolve(false);
     }
     // A first send can beat the branch picker even when the machine is already chosen.
     if (!shouldBalance) {
