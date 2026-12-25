@@ -266,12 +266,58 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     const originalDraft = getDraftSession(draftId);
     const scope = mountedRoutingScope.current;
     if (!originalDraft || originalDraft.promotedTo || !scope) return null;
-    // Owner placement routes an unpinned fresh draft at send time too: the
-    // first pin is the routing decision, after which the host is stable.
+    // A local pin is not an ingress receipt. Use stored intent rather than
+    // UI auto state (attachments/worktrees can suppress it). Workers stays
+    // unsent until the sole gateway dispatch can be adopted safely.
+    if (ownerPlacementPolicy) {
+      if (originalDraft.environmentSelection !== "manual") {
+        toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
+        return Promise.resolve(false);
+      }
+      const environment = environmentById.get(originalDraft.environmentId);
+      const isExplicitMacBook =
+        originalDraft.environmentId === ownerPlacementPolicy.macbookEnvironmentId &&
+        !ownerPlacementPolicy.heldEnvironmentIds.includes(originalDraft.environmentId) &&
+        environment?.serverConfig?.environment.platform.os === "darwin" &&
+        environment.connection.phase === "connected" &&
+        logicalProjectEnvironments.some(
+          (candidate) =>
+            candidate.environmentId === originalDraft.environmentId &&
+            candidate.projectId === originalDraft.projectId,
+        ) &&
+        providersByEnvironment
+          .get(originalDraft.environmentId)
+          ?.some(
+            (provider) =>
+              (activeProviderInstanceId === null ||
+                provider.instanceId === activeProviderInstanceId) &&
+              provider.driver === selectedProvider &&
+              (environment.serverConfig?.settings
+                ? resolveReportedProviderEnabled(
+                    environment.serverConfig.settings,
+                    originalDraft.projectId,
+                    provider,
+                  )
+                : provider.enabled) &&
+              provider.installed &&
+              provider.status !== "error" &&
+              provider.auth.status !== "unauthenticated" &&
+              provider.availability !== "unavailable",
+          );
+      if (!isExplicitMacBook) {
+        toastManager.add({
+          type: "warning",
+          title: m(msg("MacBook unavailable")),
+          description: m(msg("Your message was not sent and your draft is unchanged.")),
+        });
+        return Promise.resolve(false);
+      }
+    }
     const shouldBalance =
+      !ownerPlacementPolicy &&
       automaticEnvironment &&
       !composerHasAttachments &&
-      (originalDraft.loadBalancedEnvironmentId != null || ownerPlacementPolicy != null);
+      originalDraft.loadBalancedEnvironmentId != null;
     if (
       !shouldBalance &&
       (!isGitRepo ||
@@ -381,29 +427,6 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       );
       return true;
     };
-    // Owner placement: a pinned host is rechecked at send, never reranked. A
-    // retry after acceptance must not silently move or double-start; if the
-    // pinned worker is no longer eligible the draft waits unsent, unchanged.
-    if (shouldBalance && ownerPlacementPolicy && originalDraft.loadBalancedEnvironmentId) {
-      const current = readCurrentRouting();
-      if (!current) return Promise.resolve(false);
-      const pinnedId = originalDraft.loadBalancedEnvironmentId;
-      if (
-        originalDraft.environmentId === pinnedId &&
-        current.loadBalancingCandidates.includes(pinnedId)
-      ) {
-        return Promise.resolve(true);
-      }
-      toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
-      return Promise.resolve(false);
-    }
-    // Gateway create dispatches server-side; adopting its Thread_Id instead
-    // of composer-sending is not wired yet, so dispatch stays disabled and
-    // the draft waits unsent (same Command_Id preserved for a future retry).
-    if (shouldBalance && ownerPlacementPolicy) {
-      toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
-      return Promise.resolve(false);
-    }
     // A first send can beat the branch picker even when the machine is already chosen.
     if (!shouldBalance) {
       const { environmentId, projectId } = originalDraft;
