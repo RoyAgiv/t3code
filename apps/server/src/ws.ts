@@ -15,6 +15,7 @@ import {
   authScopeResponse,
   AuthAccessStreamError,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
@@ -323,6 +324,7 @@ import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import type { WorkersGatewayService } from "./workers/WorkersGatewayService.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as RpcInstrumentation from "./observability/RpcInstrumentation.ts";
@@ -3443,6 +3445,8 @@ const layerWsRpc = (
   settingsClient: ServerSettings.SettingsClient,
   /** A direct connection can upload files above the usual limit. */
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
+  /** Hostless Workers capability; absent means the RPCs stay inert. */
+  workersGateway?: WorkersGatewayService,
 ) =>
   Layer.mergeAll(
     layerServerConfigWsRpc({
@@ -3869,6 +3873,28 @@ const layerWsRpc = (
                   }),
               ),
             ),
+          [ORCHESTRATION_V2_WS_METHODS.createWorkers]: (input) =>
+            workersGateway
+              ? Effect.tryPromise({
+                  try: () => workersGateway.createWorkers(currentSession, input),
+                  catch: () =>
+                    new EnvironmentAuthorizationError({
+                      message: "Workers create requires a verified owner identity.",
+                      requiredScope: AuthOrchestrationOperateScope,
+                    }),
+                })
+              : Effect.succeed(null),
+          [ORCHESTRATION_V2_WS_METHODS.workerReceipt]: (input) =>
+            workersGateway
+              ? Effect.tryPromise({
+                  try: () => workersGateway.workerReceipt(currentSession, input.commandId),
+                  catch: () =>
+                    new EnvironmentAuthorizationError({
+                      message: "Workers receipt requires a verified owner identity.",
+                      requiredScope: AuthOrchestrationReadScope,
+                    }),
+                })
+              : Effect.succeed(null),
           [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
             Effect.annotateCurrentSpan({
               "orchestration_v2.command_id": input.commandId,

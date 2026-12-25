@@ -4541,6 +4541,8 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   subscribeThread: "orchestration.subscribeThread",
   subscribeCommandOutput: "orchestration.subscribeCommandOutput",
   subscribePromptSuggestion: "orchestration.subscribePromptSuggestion",
+  createWorkers: "orchestration.createWorkers",
+  workerReceipt: "orchestration.workerReceipt",
 } as const;
 
 export const OrchestrationV2SubscribeCommandOutputInput = Schema.Struct({
@@ -4761,6 +4763,36 @@ export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
 });
 export type OrchestrationV2GetWorktreeThreadIdsInput =
   typeof OrchestrationV2GetWorktreeThreadIdsInput.Type;
+
+/**
+ * Hostless Workers create: stable command + logical project + repo identity +
+ * message only. The server derives admitted candidates from trusted enrolled
+ * mapping and the gateway ingress ranks them; attachments are unsupported.
+ */
+export const OrchestrationV2CreateWorkersInput = Schema.Struct({
+  commandId: TrimmedNonEmptyString,
+  logicalProjectId: TrimmedNonEmptyString,
+  repoIdentity: TrimmedNonEmptyString,
+  title: Schema.String,
+  message: TrimmedNonEmptyString,
+  modelSelection: Schema.optionalKey(Schema.Unknown),
+});
+export type OrchestrationV2CreateWorkersInput = typeof OrchestrationV2CreateWorkersInput.Type;
+
+export const OrchestrationV2WorkerReceiptInput = Schema.Struct({
+  commandId: TrimmedNonEmptyString,
+});
+export type OrchestrationV2WorkerReceiptInput = typeof OrchestrationV2WorkerReceiptInput.Type;
+
+/** Immutable accepted mapping from the gateway's created receipt. */
+export const OrchestrationV2WorkerReceipt = Schema.Struct({
+  host: TrimmedNonEmptyString,
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  threadId: ThreadId,
+  commandId: TrimmedNonEmptyString,
+});
+export type OrchestrationV2WorkerReceipt = typeof OrchestrationV2WorkerReceipt.Type;
 
 /**
  * The client's thread search, limited to `projectIds` when given (older servers ignore it). With
@@ -5388,6 +5420,14 @@ export const OrchestrationV2RpcSchemas = {
   getWorktreeThreadIds: {
     input: OrchestrationV2GetWorktreeThreadIdsInput,
     output: OrchestrationV2WorktreeThreadIds,
+  },
+  createWorkers: {
+    input: OrchestrationV2CreateWorkersInput,
+    output: Schema.NullOr(OrchestrationV2WorkerReceipt),
+  },
+  workerReceipt: {
+    input: OrchestrationV2WorkerReceiptInput,
+    output: Schema.NullOr(OrchestrationV2WorkerReceipt),
   },
   getOlderSettledThreads: {
     input: OrchestrationV2GetOlderSettledThreadsInput,
