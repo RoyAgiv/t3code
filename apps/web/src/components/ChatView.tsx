@@ -1641,21 +1641,15 @@ export default function ChatView(props: ChatViewProps) {
     (!draftThread?.branch || draftThread.environmentSelection === "auto") &&
     !draftThread?.worktreePath,
   );
-  // Owner placement offers exactly two choices — for fresh automatic drafts
-  // AND after an explicit MacBook pick: Automatic workers, plus the configured
-  // workstation when that exact enrolled identity reports darwin, from any
-  // client origin, never the browser's own primary machine. When the
-  // registered workstation is unavailable for this project, the choice stays
-  // visible but disabled instead of being silently omitted. Drafts already
-  // owned elsewhere (historical manual worker, attachments, secured keys,
-  // picked branch/worktree) keep the full list and their exact owner.
+  // Exactly two choices (automatic or explicit-MacBook drafts): Automatic
+  // workers plus the configured darwin identity; unavailable stays disabled.
+  // Drafts owned elsewhere keep the full list and their exact owner.
   const placementMacbookId =
     ownerPlacementPolicy !== null
       ? resolveMacbookEnvironmentId(
           logicalProjectEnvironments.map((candidate) => ({
             environmentId: candidate.environmentId,
-            os: environmentById.get(candidate.environmentId)?.serverConfig?.environment
-              .platform.os,
+            os: environmentById.get(candidate.environmentId)?.serverConfig?.environment.platform.os,
           })),
           ownerPlacementPolicy,
         )
@@ -1672,13 +1666,17 @@ export default function ChatView(props: ChatViewProps) {
                 (candidate) => candidate.environmentId === placementMacbookId,
               )
             : undefined;
-          return macbook
+          // Enrolled but disconnected stays visible-yet-unavailable.
+          const macbookConnected =
+            macbook !== undefined &&
+            environmentById.get(macbook.environmentId)?.connection.phase === "connected";
+          return macbook && macbookConnected
             ? [{ ...macbook, label: "MacBook" }]
             : [
                 {
                   environmentId: ownerPlacementPolicy.macbookEnvironmentId,
                   projectId: null,
-                  label: "MacBook unavailable",
+                  label: gt`MacBook unavailable`,
                   isPrimary: false,
                   machine: "laptop" as const,
                   disabled: true,
@@ -4786,7 +4784,9 @@ export default function ChatView(props: ChatViewProps) {
                                     : {})}
                                   autoEnvironmentLabel={autoEnvironmentLabel}
                                   autoEnvironmentItemLabel={
-                                    ownerPlacementPolicy !== null ? gt`Automatic workers` : undefined
+                                    ownerPlacementPolicy !== null
+                                      ? gt`Automatic workers`
+                                      : undefined
                                   }
                                   environmentOptionsOverride={placementEnvironmentOptions}
                                   onAutoEnvironment={
@@ -4895,9 +4895,7 @@ export default function ChatView(props: ChatViewProps) {
                     ownerPlacementPolicy !== null ? gt`Automatic workers` : undefined
                   }
                   environmentOptionsOverride={placementEnvironmentOptions}
-                  onAutoEnvironment={
-                    canAutoBalanceDraft ? onAutoEnvironmentStable : undefined
-                  }
+                  onAutoEnvironment={canAutoBalanceDraft ? onAutoEnvironmentStable : undefined}
                   {...(canChangeEnvironment
                     ? { onEnvironmentChange: onEnvironmentChangeStable }
                     : {})}
