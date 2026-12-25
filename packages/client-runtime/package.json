@@ -54,6 +54,7 @@
     "./worktree-setup": "./src/worktreeSetup.ts",
     "./load-balancing": "./src/load-balancing.ts",
     "./placement-policy": "./src/placement-policy.ts",
+    "./workers-placement": "./src/workers-placement.ts",
     "./project-favicon-cache": "./src/projectFaviconCache.ts",
     "./project-content-search": "./src/projectContentSearch.ts",
     "./user-message": "./src/userMessage.ts",

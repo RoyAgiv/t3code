@@ -56,6 +56,7 @@ import { vcsEnvironment } from "../../state/vcs";
 import { readInitialBranchRefs } from "../../state/queries";
 import { resolveDefaultWorktreeBaseBranch } from "../BranchToolbar.logic";
 import { seedDraftModelSelection } from "../../lib/seedDraftModelSelection";
+import { workersReservationLedger } from "../../state/workersReservations";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
 
 interface DraftEnvironmentRoutingInput {
@@ -213,7 +214,13 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
   const loadBalancing = useLoadBalancedEnvironment(
     needsLoadBalancing ? loadBalancingCandidates : [],
     loadBalancingSettings.loadBalancingWeights,
+    ownerPlacementPolicy ? { ledger: workersReservationLedger, commandId: draftId } : undefined,
   );
+  // Terminal release: once accepted as a thread, telemetry accounts for the load.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases the Workers reservation once the draft is accepted as a thread
+  useEffect(() => {
+    if (draftThread?.promotedTo && draftId) workersReservationLedger.release(draftId);
+  }, [draftThread?.promotedTo, draftId]);
   const mountedRoutingScope = useRef<object | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidates send preparation when the draft or project scope closes
   useLayoutEffect(() => {
@@ -397,6 +404,11 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       )
         return false;
 
+      if (
+        ownerPlacementPolicy &&
+        workersReservationLedger.bind(draftId, target.environmentId) !== target.environmentId
+      )
+        return false;
       carryFanoutSelections(originalDraft, target.environmentId);
       // The send must read the target project's composer and provider context after retargeting.
       flushSync(() =>
@@ -443,6 +455,11 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       ownerPlacementPolicy &&
       draft.loadBalancedEnvironmentId &&
       draft.environmentId === draft.loadBalancedEnvironmentId
+    )
+      return;
+    if (
+      ownerPlacementPolicy &&
+      workersReservationLedger.bind(draftId, target.environmentId) !== target.environmentId
     )
       return;
     const projectRef = scopeProjectRef(target.environmentId, target.projectId);
@@ -493,6 +510,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     isEnvironmentChanging,
     draftId,
     logicalProjectEnvironments,
+    ownerPlacementPolicy,
     sendInFlightRef,
     getDraftSession,
     setDraftThreadContext,
@@ -542,13 +560,15 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     environmentChangeRef.current?.controller.abort();
     environmentChangeRef.current = null;
     setBusyEnvironmentChange(null);
+    // An explicit re-pick is the one deliberate rerank: free the old pin first.
+    if (ownerPlacementPolicy) workersReservationLedger.release(draftId);
     const automaticWorkerIds = ownerPlacementPolicy
       ? new Set(
           automaticWorkerEnvironmentIds(
             logicalProjectEnvironments.map((candidate) => ({
               environmentId: candidate.environmentId,
-              os: environmentById.get(candidate.environmentId)?.serverConfig?.environment
-                .platform.os,
+              os: environmentById.get(candidate.environmentId)?.serverConfig?.environment.platform
+                .os,
             })),
             ownerPlacementPolicy,
           ),
@@ -710,6 +730,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
           ...keptBase,
         });
       }
+      if (ownerPlacementPolicy) workersReservationLedger.release(draftId);
       if (moved) seedDraftModelSelection(draftId, projectRef);
     };
     const finish = () => {

@@ -23,6 +23,7 @@ import { expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
+import { workersReservationLedger } from "../../state/workersReservations";
 import { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
 import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
@@ -799,11 +800,18 @@ it("pins a fresh automatic draft to the authorized linux worker and sends withou
     environmentSelection: "auto",
     loadBalancedEnvironmentId: null,
   });
+  workersReservationLedger.release(draftId);
   const prepared = vi.fn();
   await using screen = await render(
     <Harness
       input={{
-        ...withPlatformOs(input, new Map([[a, "darwin"], [b, "linux"]])),
+        ...withPlatformOs(
+          input,
+          new Map([
+            [a, "darwin"],
+            [b, "linux"],
+          ]),
+        ),
         ownerPlacementPolicy,
         draftThread: store.getDraftSession(draftId),
       }}
@@ -817,6 +825,8 @@ it("pins a fresh automatic draft to the authorized linux worker and sends withou
       loadBalancedEnvironmentId: b,
     }),
   );
+  // Acceptance binds the stable command to its worker before any send.
+  expect(workersReservationLedger.boundEnvironmentId(draftId)).toBe(b);
   await screen.getByRole("button", { name: "Send" }).click();
   await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(true));
   // The pin is stable: sending rechecks it instead of reranking to a new host.
@@ -838,20 +848,26 @@ it("does not rerank a pinned draft when its worker becomes ineligible", async ()
     environmentSelection: "auto",
     loadBalancedEnvironmentId: null,
   });
+  workersReservationLedger.release(draftId);
   const routed = {
-    ...withPlatformOs(input, new Map([[a, "darwin"], [b, "linux"]])),
+    ...withPlatformOs(
+      input,
+      new Map([
+        [a, "darwin"],
+        [b, "linux"],
+      ]),
+    ),
     ownerPlacementPolicy,
     draftThread: store.getDraftSession(draftId),
   };
   const prepared = vi.fn();
   await using screen = await render(<Harness input={routed} onPrepared={prepared} />);
-  await vi.waitFor(() =>
-    expect(store.getDraftSession(draftId)?.loadBalancedEnvironmentId).toBe(b),
-  );
+  await vi.waitFor(() => expect(store.getDraftSession(draftId)?.loadBalancedEnvironmentId).toBe(b));
   await screen.rerender(<Harness input={withOfflineMachine(routed, b)} onPrepared={prepared} />);
   await screen.getByRole("button", { name: "Send" }).click();
   await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(false));
   // Still pinned to the same host, unsent — never silently moved or restarted.
+  expect(workersReservationLedger.boundEnvironmentId(draftId)).toBe(b);
   expect(resources.refreshSelection).not.toHaveBeenCalled();
   expect(store.getDraftSession(draftId)).toMatchObject({
     environmentId: b,
@@ -879,7 +895,13 @@ it("leaves a draft unsent and unchanged when no automatic worker can take it", a
   await using screen = await render(
     <Harness
       input={{
-        ...withPlatformOs(input, new Map([[a, "darwin"], [b, "linux"]])),
+        ...withPlatformOs(
+          input,
+          new Map([
+            [a, "darwin"],
+            [b, "linux"],
+          ]),
+        ),
         ownerPlacementPolicy,
         draftThread: store.getDraftSession(draftId),
       }}
