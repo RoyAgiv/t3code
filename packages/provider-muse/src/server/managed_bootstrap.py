@@ -230,7 +230,8 @@ def launch_fixed_muse(directory, manifest, fd, bootstrap, release_ns):
         if witness["Cgroup"] != bootstrap["Cgroup"] or witness["Boot_Id"] != bootstrap["Boot_Id"] or now <= release_ns:
             fail("provider birth witness mismatch")
         write_witness(directory, "provider-start.json", {"Intent_Fingerprint": manifest["Intent_Fingerprint"],
-            "Command_Id": manifest["Command_Id"], "Thread_Id": manifest["Thread_Id"],
+            "Command_Id": manifest["Command_Id"], "Environment_Id": manifest["Environment_Id"],
+            "Native_Project_Id": manifest["Native_Project_Id"], "Thread_Id": manifest["Thread_Id"],
             "Run_Id": manifest["Run_Id"], "Attempt_Id": manifest["Attempt_Id"],
             "Release_Monotonic_NS": str(release_ns),
             "Spawn_Before_Monotonic_NS": str(before_spawn),
@@ -261,6 +262,7 @@ def run_managed(directory, digest):
         try:
             write_witness(directory, "bootstrap-ready.json", {"Manifest_SHA256": digest,
                 "Command_Id": manifest["Command_Id"], "Intent_Fingerprint": manifest["Intent_Fingerprint"],
+                "Environment_Id": manifest["Environment_Id"], "Native_Project_Id": manifest["Native_Project_Id"],
                 "Thread_Id": manifest["Thread_Id"], "Run_Id": manifest["Run_Id"], "Attempt_Id": manifest["Attempt_Id"],
                 **bootstrap, **observed, **gate.socket_witness()})
             released = gate.wait()

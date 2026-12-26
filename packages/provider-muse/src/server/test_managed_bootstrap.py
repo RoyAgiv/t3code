@@ -31,7 +31,7 @@ def fixture_child(directory, digest):
         gate = bootstrap.PrivateReleaseGate(directory, manifest, digest)
         try:
             bootstrap.write_witness(directory, "bootstrap-ready.json",
-                {"Manifest_SHA256": digest, **identity, **gate.socket_witness()})
+                {"Manifest_SHA256": digest, **{key: manifest[key] for key in ("Command_Id", "Intent_Fingerprint", "Environment_Id", "Native_Project_Id", "Thread_Id", "Run_Id", "Attempt_Id")}, **identity, **gate.socket_witness()})
             released = gate.wait()
         finally:
             gate.close()

@@ -15,6 +15,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { launchManagedMuseHost, type ManagedMuseBootstrapPlan } from "./managedMuseHost.ts";
 
 export class MuseSdkError extends Schema.TaggedError<MuseSdkError>()("MuseSdkError", {
   operation: Schema.String,
@@ -62,6 +63,8 @@ export interface MuseSdkHostOptions {
   readonly startupTimeoutMs?: number;
   readonly onProcessExit?: (exit: ProcessExit) => void;
   readonly onProcessSpawn?: (pid: number) => void;
+  /** Internal managed bootstrap only, never an ordinary provider launch fallback. */
+  readonly managedBootstrap?: ManagedMuseBootstrapPlan;
 }
 
 import { makeMuseEnvironment } from "./capabilities.ts";
@@ -162,6 +165,17 @@ export async function createMuseSdkHost(
   spawn: typeof spawnMspConnection = spawnMspConnection,
 ): Promise<MuseSdkHost> {
   options.signal?.throwIfAborted();
+  if (options.managedBootstrap !== undefined) {
+    return launchManagedMuseHost(options.managedBootstrap, {
+      spawn,
+      initializeParams: museInitializeParams(options.readOnly),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.startupTimeoutMs !== undefined ? { startupTimeoutMs: options.startupTimeoutMs } : {}),
+      ...(options.environment !== undefined ? { environment: options.environment } : {}),
+      ...(options.onProcessExit !== undefined ? { onProcessExit: options.onProcessExit } : {}),
+      // The SDK's raw child PID belongs to the inert bootstrap, not the provider.
+    });
+  }
   const launch = options.launch ?? { command: options.binaryPath, args: [] };
   const handshake = spawn({
     command: launch.command,
