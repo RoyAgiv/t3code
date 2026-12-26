@@ -180,7 +180,8 @@ import {
   MAX_WAIT_TIMEOUT_MS,
   assertTargetWithinLimits,
   isLiveCallerShell,
-  launchCommandId,
+  historicalLaunchCommandId,
+  assertOrdinaryClientRequestId,
   readableDelegatedTaskId,
   targetRequired,
   threadNotFound,
@@ -2168,8 +2169,10 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const requestKey = (clientRequestId: string | undefined): Effect.Effect<string> =>
-    clientRequestId === undefined ? random.uuidV4() : Effect.succeed(clientRequestId);
+  const requestKey = (clientRequestId: string | undefined): Effect.Effect<string, OrchestratorMcpFailure> =>
+    assertOrdinaryClientRequestId(clientRequestId).pipe(
+      Effect.andThen(clientRequestId === undefined ? random.uuidV4() : Effect.succeed(clientRequestId)),
+    );
 
   const taskNotFound = Effect.fn("OrchestratorMcpService.taskNotFound")(function* (
     scope: McpThreadInvocationScope,
@@ -2801,6 +2804,7 @@ const make = Effect.gen(function* () {
 
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
+      yield* assertOrdinaryClientRequestId(input.clientRequestId);
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(scope, parent, input.projectId);
       yield* assertLiveCallerForOtherProject(scope, parent, projectId);
@@ -2999,6 +3003,7 @@ const make = Effect.gen(function* () {
       },
     ),
     requestSecret: Effect.fn("OrchestratorMcpService.requestSecret")(function* (scope, input) {
+      yield* assertOrdinaryClientRequestId(input.clientRequestId);
       const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "request_secret");
       const threadId = threadScope.thread.threadId;
       const run = ThreadManagementService.latestActiveRun(parent);
@@ -3366,6 +3371,7 @@ const make = Effect.gen(function* () {
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
+      yield* assertOrdinaryClientRequestId(input.clientRequestId);
       const title = firstLineTitle(input.title);
       const environmentId =
         input.target === undefined
@@ -3591,6 +3597,7 @@ const make = Effect.gen(function* () {
       return yield* readTask(scope, taskId, false, true);
     }),
     cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (callerScope, input) {
+      yield* assertOrdinaryClientRequestId(input.clientRequestId);
       const scope = yield* requireThreadScope(callerScope, "task_cancel");
       const current = yield* readTask(scope, input.taskId);
       const childThreadId = current.childThreadId;
@@ -4074,7 +4081,7 @@ const make = Effect.gen(function* () {
         input.clientRequestId === undefined
           ? undefined
           : ThreadId.make(
-              yield* launchCommandId(scope.requestNamespace, input.clientRequestId).pipe(
+              yield* historicalLaunchCommandId(scope.requestNamespace, input.clientRequestId).pipe(
                 Effect.provideService(Digest.Digest, digest),
               ),
             );

@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 
 import {
   CommandId,
+  isReservedMacsConnectCommandId,
   IsoDateTime,
   NonNegativeInt,
   ThreadId,
@@ -38,6 +39,9 @@ const ThreadMetadataClientRequestId = TrimmedNonEmptyString.check(Schema.isMaxLe
         : "clientRequestId must contain valid paired Unicode surrogates.",
     ),
   )
+  .check(Schema.makeFilter((value) =>
+    !isReservedMacsConnectCommandId(value) || "Reserved Macs Connect command ID is not accepted for mutations.",
+  ))
   .annotate({ description: "Stable idempotency key to reuse when retrying this mutation." });
 
 export const ThreadMetadataMcpAction = Schema.Literals(["rename", "regenerate_title"]);

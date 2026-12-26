@@ -2,7 +2,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
 import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
-import type { CommandId } from "@t3tools/contracts/baseSchemas";
+import { type CommandId, isReservedMacsConnectCommandId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
@@ -142,6 +142,12 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
   incoming: OrchestrationV2Command,
   sender: { readonly managesProviders: boolean },
 ) {
+  if (isReservedMacsConnectCommandId(incoming.commandId)) {
+    return yield* new Orchestrator.OrchestratorCommandRejectedError({
+      commandId: incoming.commandId, commandType: incoming.type,
+      cause: "Reserved Macs Connect command ID is not accepted for mutations.",
+    });
+  }
   const command =
     incoming.type === "message.dispatch"
       ? yield* withGuestAttachments(incoming)
@@ -341,6 +347,12 @@ export const makeAttachmentSender = Effect.gen(function* () {
     retryable,
     ...input
   }: ThreadManagement.ThreadManagementSendInput & { readonly retryable: boolean }) {
+    if (isReservedMacsConnectCommandId(input.commandId)) {
+      return yield* new Orchestrator.OrchestratorCommandRejectedError({
+        commandId: input.commandId, commandType: "message.dispatch",
+        cause: "Reserved Macs Connect command ID is not accepted for mutations.",
+      });
+    }
     if (!retryable) return yield* sendToThread(input);
     // Claims happen before dispatch takes the thread lock. Only the first call needs the pending files.
     return yield* sends.withLock(
@@ -363,6 +375,14 @@ export const makeAttachmentSender = Effect.gen(function* () {
 export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(function* (
   input: ThreadLaunch.ThreadLaunchInput,
 ) {
+  if (isReservedMacsConnectCommandId(input.commandId)) {
+    return yield* new ThreadLaunch.ThreadLaunchError({
+      operation: "resolve-project",
+      commandId: input.commandId,
+      projectId: input.projectId,
+      cause: "Reserved Macs Connect command ID is not accepted for mutations.",
+    });
+  }
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   yield* AttachmentClaims.validateAttachmentLimits(input.initialMessage?.attachments ?? []);
   if (!input.initialMessage?.attachments.some(AttachmentClaims.attachmentIsPendingUpload)) {

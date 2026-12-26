@@ -25,6 +25,7 @@ import {
 } from "@t3tools/contracts/auth";
 import {
   CommandId,
+  isReservedMacsConnectCommandId,
   AuthSessionId,
   ClientConnectionMethod,
   ClientDeviceType,
@@ -3296,7 +3297,13 @@ export const layerOrchestrationDispatchWsRpc = (options: {
       };
       return OrchestrationDispatchWsRpcGroup.of({
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
-          Effect.annotateCurrentSpan({
+          isReservedMacsConnectCommandId(command.commandId)
+            ? Effect.fail(new OrchestrationV2DispatchCommandError({
+                commandId: command.commandId,
+                commandType: command.type,
+                message: "Reserved Macs Connect command ID is not accepted for mutations.",
+              }))
+            : Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,
             "orchestration_v2.command_type": command.type,
             "orchestration_v2.thread_id":
@@ -3874,7 +3881,12 @@ const layerWsRpc = (
               ),
             ),
           [ORCHESTRATION_V2_WS_METHODS.createWorkers]: (input) =>
-            workersGateway
+            isReservedMacsConnectCommandId(input.commandId)
+              ? Effect.fail(new EnvironmentAuthorizationError({
+                  message: "Reserved Macs Connect command ID is not accepted for mutations.",
+                  requiredScope: AuthOrchestrationOperateScope,
+                }))
+              : workersGateway
               ? Effect.tryPromise({
                   try: () => workersGateway.createWorkers(currentSession, input),
                   catch: () =>
@@ -3904,7 +3916,13 @@ const layerWsRpc = (
                   reason: "not_provisioned" as const,
                 }),
           [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
-            Effect.annotateCurrentSpan({
+            isReservedMacsConnectCommandId(input.commandId)
+              ? Effect.fail(new OrchestrationV2ThreadLaunchError({
+                  commandId: input.commandId,
+                  projectId: input.projectId,
+                  message: "Reserved Macs Connect command ID is not accepted for mutations.",
+                }))
+              : Effect.annotateCurrentSpan({
               "orchestration_v2.command_id": input.commandId,
               "orchestration_v2.project_id": input.projectId,
             }).pipe(

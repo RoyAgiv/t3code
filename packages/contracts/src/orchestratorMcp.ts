@@ -5,6 +5,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { AuthMcpClientAccess } from "./auth.ts";
 import {
   ContextTransferId,
+  isReservedMacsConnectCommandId,
   EnvironmentId,
   GitRefName,
   IsoDateTime,
@@ -58,7 +59,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
 const OrchestratorMcpTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
-export const OrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(256))
+const HistoricalOrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(256))
   .check(
     Schema.makeFilter((value) =>
       hasOnlyPairedSurrogates(value)
@@ -67,6 +68,11 @@ export const OrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema
     ),
   )
   .annotate({ description: "Reuse it to retry the same call. A new call gets a new key." });
+export const OrchestratorMcpClientRequestId = HistoricalOrchestratorMcpClientRequestId.check(
+  Schema.makeFilter((value) =>
+    !isReservedMacsConnectCommandId(value) || "Reserved Macs Connect command ID is not accepted for mutations.",
+  ),
+);
 
 // OpenCode 1.15 serializes nested MCP union objects as JSON strings; decode that form at the boundary.
 const OrchestratorMcpScheduleFromJsonString = Schema.fromJsonString(
@@ -440,7 +446,7 @@ export const OrchestratorMcpThreadListInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   projectId: OrchestratorMcpProjectTarget,
   allProjects: Schema.optional(Schema.Boolean),
-  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  clientRequestId: Schema.optional(HistoricalOrchestratorMcpClientRequestId),
   statuses: Schema.optional(
     Schema.Array(OrchestratorMcpThreadStatus).check(Schema.isMaxLength(10)),
   ),

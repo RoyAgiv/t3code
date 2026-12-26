@@ -1,5 +1,6 @@
 import {
   CommandId,
+  isReservedMacsConnectCommandId,
   MessageId,
   ProjectId,
   RunId,
@@ -945,6 +946,13 @@ const make = Effect.gen(function* () {
   };
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+    if (isReservedMacsConnectCommandId(command.commandId)) {
+      return Effect.fail(new Orchestrator.OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Reserved Macs Connect command ID is not accepted for mutations.",
+      }));
+    }
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
@@ -1013,6 +1021,13 @@ const make = Effect.gen(function* () {
   const sendToThread: ThreadManagementServiceShape["sendToThread"] = Effect.fn(
     "ThreadManagementService.sendToThread",
   )(function* (input) {
+    if (isReservedMacsConnectCommandId(input.commandId)) {
+      return yield* new Orchestrator.OrchestratorCommandRejectedError({
+        commandId: input.commandId,
+        commandType: "message.dispatch",
+        cause: "Reserved Macs Connect command ID is not accepted for mutations.",
+      });
+    }
     // A fresh send, or one that asks for a result, never joins a running turn.
     const startsNewTurn = input.freshContext === true || input.outputSchema !== undefined;
     const mode =

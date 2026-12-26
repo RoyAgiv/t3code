@@ -2,7 +2,7 @@ import type {
   ProjectionRecordField,
   ProjectionRecordFilter,
 } from "../orchestration-v2/ProjectionStore.ts";
-import { CommandId, EnvironmentId, ThreadId, type ProjectId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, EnvironmentId, ThreadId, isReservedMacsConnectCommandId, type ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   isProviderNativeSubagentThread,
   type OrchestrationV2ThreadShell,
@@ -418,7 +418,7 @@ export const validateThreadWaitTimeoutMs = (
 };
 
 /** A fixed-length id, so a long key fits in the scratch folder name derived from it. */
-export const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
+export const historicalLaunchCommandId = Effect.fn("mcp.historicalLaunchCommandId")(function* (
   namespace: string,
   key: string,
 ) {
@@ -427,6 +427,22 @@ export const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
   const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
   const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
   return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
+});
+
+export const assertOrdinaryClientRequestId = (key: string | undefined) =>
+  isReservedMacsConnectCommandId(key)
+    ? Effect.fail(new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "Reserved Macs Connect command ID is not accepted for mutations.",
+      }))
+    : Effect.void;
+
+export const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
+  namespace: string,
+  key: string,
+) {
+  yield* assertOrdinaryClientRequestId(key);
+  return yield* historicalLaunchCommandId(namespace, key);
 });
 
 export const newCommandId = Effect.fn("mcp.newCommandId")(function* () {
