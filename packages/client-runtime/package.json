@@ -56,6 +56,7 @@
     "./placement-policy": "./src/placement-policy.ts",
     "./workers-placement": "./src/workers-placement.ts",
     "./owner-workers-client": "./src/owner-workers-client.ts",
+    "./owner-workers-journal-port": "./src/owner-workers-journal-port.ts",
     "./workers-gateway": "./src/workers-gateway.ts",
     "./project-favicon-cache": "./src/projectFaviconCache.ts",
     "./project-content-search": "./src/projectContentSearch.ts",
