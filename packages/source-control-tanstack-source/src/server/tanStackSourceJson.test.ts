@@ -68,6 +68,32 @@ describe("toChecks", () => {
   });
 });
 
+describe("toChangeRequest visibility", () => {
+  const pull: Json.SourcePull = {
+    number: 1,
+    title: "Synthetic",
+    state: "open",
+    draft: false,
+    author: null,
+    head: "main",
+    createdAt: 1,
+  };
+  const target = { host: HOST, repository: "fixture/repo" };
+
+  it("preserves explicit public/private and omits absent or unknown visibility", () => {
+    expect(Json.toChangeRequest({ ...pull, visibility: "public" }, target).visibility).toBe(
+      "public",
+    );
+    expect(Json.toChangeRequest({ ...pull, visibility: "private" }, target).visibility).toBe(
+      "private",
+    );
+    expect(Json.toChangeRequest(pull, target)).not.toHaveProperty("visibility");
+    expect(Json.toChangeRequest({ ...pull, visibility: "future" }, target)).not.toHaveProperty(
+      "visibility",
+    );
+  });
+});
+
 describe("toReviewComment", () => {
   it("anchors added and right-side lines on new, deleted and left-side lines on old", () => {
     const draft = (position: Parameters<typeof Json.toReviewComment>[0]["position"]) =>
