@@ -13,6 +13,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
+import { createVerifiedMintOwnerProvenance } from "./CloudConnectOwnerProvenance.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
@@ -265,6 +266,121 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             (yield* serverAuth.listPairingLinks()).some((link) => link.connectDeviceRequest),
           ).toBe(false);
         }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
+    it.effect(
+      "keeps fresh cloud owner provenance private, never upgrades a legacy pending grant, and cuts off revoked sessions",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const admin = yield* serverAuth.issueSession({ label: "Owner" });
+          const key = makeDpopKey(),
+            other = makeDpopKey();
+          const proof = createVerifiedMintOwnerProvenance({
+            issuer: "https://synthetic-relay.test",
+            subject: "synthetic-owner",
+            environmentId: "synthetic-env",
+            proofKeyThumbprint: key.thumbprint,
+            linkEpoch: "11111111-1111-4111-8111-111111111111",
+          })!;
+          // Existing pending grant is intentionally not upgraded by a later verified mint.
+          const legacy = yield* serverAuth.issueConnectCredential({
+            proofKeyThumbprint: key.thumbprint,
+            requireApproval: true,
+          });
+          const reused = yield* serverAuth.issueConnectCredential({
+            proofKeyThumbprint: key.thumbprint,
+            requireApproval: true,
+            cloudOwnerProvenance: proof,
+          });
+          expect(reused.credential).toBe(legacy.credential);
+          const exchange = (credential: string) =>
+            serverAuth.exchangeBootstrapCredentialForAccessToken(
+              credential,
+              undefined,
+              requestMetadata,
+              { proofKeyThumbprint: key.thumbprint },
+            );
+          expect((yield* exchange(legacy.credential).pipe(Effect.flip))._tag).toBe(
+            "ServerAuthConnectApprovalPendingError",
+          );
+          const [pending] = (yield* serverAuth.listPairingLinks()).filter(
+            (link) => link.connectDeviceRequest !== undefined,
+          );
+          expect(JSON.stringify(pending)).not.toContain("cloudOwnerProvenance");
+          expect(yield* serverAuth.approveConnectDevice(pending!.id)).toBe(true);
+          const authenticate = (token: string) =>
+            Effect.gen(function* () {
+              const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1000);
+              return yield* serverAuth.authenticateHttpRequest({
+                method: "GET",
+                url: "/api/auth/session",
+                cookies: {},
+                headers: {
+                  host: "192.168.1.50:3773",
+                  authorization: `DPoP ${token}`,
+                  dpop: key.sign({
+                    method: "GET",
+                    url: "http://192.168.1.50:3773/api/auth/session",
+                    token,
+                    iat,
+                  }),
+                },
+              } as never);
+            });
+          const read = serverAuth.readCloudConnectOwnerProvenance!;
+          const legacySession = yield* authenticate(
+            (yield* exchange(legacy.credential)).access_token,
+          );
+          expect(yield* read(legacySession)).toBeNull();
+
+          const fresh = yield* serverAuth.issueConnectCredential({
+            proofKeyThumbprint: key.thumbprint,
+            requireApproval: true,
+            cloudOwnerProvenance: proof,
+          });
+          const pairings = yield* serverAuth.listPairingLinks();
+          expect(JSON.stringify(pairings)).not.toContain("cloudOwnerProvenance");
+          expect(JSON.stringify(pairings)).not.toContain("t3-cloud-owner-v1:");
+          const token = yield* exchange(fresh.credential);
+          const principal = yield* authenticate(token.access_token);
+          expect(yield* read(principal)).toBe(proof);
+          expect(yield* read({ ...principal, proofKeyThumbprint: other.thumbprint })).toBeNull();
+          expect(JSON.stringify(principal)).not.toContain("cloudOwnerProvenance");
+          expect(JSON.stringify(token)).not.toContain("t3-cloud-owner-v1:");
+          expect(
+            JSON.stringify(yield* serverAuth.listClientSessions(admin.sessionId)),
+          ).not.toContain("cloudOwnerProvenance");
+          expect(
+            JSON.stringify(yield* serverAuth.listClientSessions(admin.sessionId)),
+          ).not.toContain("t3-cloud-owner-v1:");
+          expect(yield* read(legacySession)).toBeNull();
+          // Cloud Connect remains fixed-lifetime and must freshly mint after expiration.
+          expect(
+            (yield* serverAuth
+              .renewAccessToken(token.access_token, key.thumbprint, Effect.void)
+              .pipe(Effect.flip))._tag,
+          ).toBe("ServerAuthInvalidCredentialError");
+          // Ordinary renewable DPoP sessions remain legacy across renewal.
+          const plainPair = yield* serverAuth.issuePairingCredential({
+            scopes: ["orchestration:read"],
+          });
+          const plain = yield* exchange(plainPair.credential);
+          const renewed = yield* serverAuth.renewAccessToken(
+            plain.access_token,
+            key.thumbprint,
+            Effect.void,
+          );
+          const plainAfter = yield* sessions.verify(renewed.access_token);
+          expect(yield* read(plainAfter)).toBeNull();
+
+          expect(yield* serverAuth.revokeClientSession(admin.sessionId, principal.sessionId)).toBe(
+            true,
+          );
+          expect(yield* read(principal)).toBeNull(); // captured authenticated principal is no longer authority
+          expect(yield* read(legacySession)).toBeNull();
+        }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
     it.effect("renews a pairing-link DPoP session in place while its device keeps using it", () =>

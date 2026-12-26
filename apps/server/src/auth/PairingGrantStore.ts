@@ -40,6 +40,8 @@ export interface BootstrapGrant {
   readonly subject: string;
   readonly label?: string;
   readonly proofKeyThumbprint?: string;
+  /** Internal provenance only from the verified cloud mint. */
+  readonly cloudOwnerProvenance?: string;
   readonly expiresAt: DateTime.DateTime;
 }
 
@@ -253,6 +255,7 @@ export class PairingGrantStore extends Context.Service<
       readonly subject?: string;
       readonly label?: string;
       readonly proofKeyThumbprint?: string;
+      readonly cloudOwnerProvenance?: string;
       readonly purpose?: "startup";
       /** Issues a hidden `<LEVEL>-` code that only an agent sign-in at this level can spend. */
       readonly mcpApproval?: AuthMcpClientAccess;
@@ -494,6 +497,9 @@ const make = Effect.gen(function* () {
         subject,
         label: input?.label ?? null,
         proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
+        ...(subject === "cloud-connect" && input?.proofKeyThumbprint && input.cloudOwnerProvenance
+          ? { cloudOwnerProvenance: input.cloudOwnerProvenance }
+          : {}),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
         createdAt: now,
         expiresAt: expiresAt,
@@ -669,6 +675,9 @@ const make = Effect.gen(function* () {
           ...(consumed.value.label ? { label: consumed.value.label } : {}),
           ...(consumed.value.proofKeyThumbprint
             ? { proofKeyThumbprint: consumed.value.proofKeyThumbprint }
+            : {}),
+          ...(consumed.value.cloudOwnerProvenance
+            ? { cloudOwnerProvenance: consumed.value.cloudOwnerProvenance }
             : {}),
           expiresAt: consumed.value.expiresAt,
         } satisfies BootstrapGrant;

@@ -62,6 +62,10 @@ import * as HttpServer from "effect/http/HttpServer";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import {
+  createVerifiedMintOwnerProvenance,
+  resolveCurrentCloudOwnerScope,
+} from "../auth/CloudConnectOwnerProvenance.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
@@ -76,8 +80,10 @@ import {
 } from "./CliState.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 import * as CloudMintKeys from "./CloudMintKeys.ts";
+import { invalidateCloudOwnerLink, withCloudOwnerLinkLock } from "./CloudOwnerLinkLock.ts";
 import {
   AGENT_ACTIVITY_PENDING_REMOVALS_SECRET,
+  CLOUD_CONNECT_OWNER_LINK_EPOCH,
   CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINK_REVOKED,
@@ -481,6 +487,10 @@ export class CloudLink extends Context.Service<
       | EnvironmentAuth.ServerAuthInternalError
       | ManagedLimits.ManagedPolicyRefusedError
     >;
+    /** Server-internal current identity observation only. Not an authorization or reusable dispatch permit. */
+    readonly resolveConnectOwnerScope?: (
+      session: EnvironmentAuth.AuthenticatedSession,
+    ) => Effect.Effect<string | null>;
     readonly mintCredential: (
       request: RelayCloudMintCredentialRequest,
     ) => Effect.Effect<
@@ -853,34 +863,45 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       yield* secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
       yield* secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG);
 
-      // Written together, so mint key requests never send one relay the other's credential.
-      yield* mintKeys.replaceLink(
+      // Pair epoch with the actual current link under the same CLI/server lock.
+      yield* withCloudOwnerLinkLock(
         Effect.gen(function* () {
-          // The old link goes first, so a failed or interrupted relink leaves the machine unlinked
-          // rather than linked with the new URL and the old credential.
-          yield* secrets.remove(CLOUD_LINKED_USER_ID);
-          yield* secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET);
-          yield* secrets.set(RELAY_URL_SECRET, stringToBytes(payload.relayUrl));
-          yield* secrets.set(
-            RELAY_ISSUER_SECRET,
-            stringToBytes(payload.relayIssuer ?? payload.relayUrl),
+          yield* validateLinkedCloudUser(payload.cloudUserId);
+          yield* invalidateCloudOwnerLink(secrets);
+          // Written together, so mint key requests never send one relay the other's credential.
+          yield* mintKeys.replaceLink(
+            Effect.gen(function* () {
+              // The old link goes first, so a failed or interrupted relink leaves the machine unlinked
+              // rather than linked with the new URL and the old credential.
+              yield* secrets.remove(CLOUD_LINKED_USER_ID);
+              yield* secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET);
+              yield* secrets.set(RELAY_URL_SECRET, stringToBytes(payload.relayUrl));
+              yield* secrets.set(
+                RELAY_ISSUER_SECRET,
+                stringToBytes(payload.relayIssuer ?? payload.relayUrl),
+              );
+              yield* secrets.set(
+                RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+                stringToBytes(payload.environmentCredential),
+              );
+              yield* secrets.remove(CLOUD_LINK_REVOKED);
+              // Pin first: the followed manifest is bound to the old pin, so a failed write keeps it in force.
+              yield* secrets.set(CLOUD_MINT_PUBLIC_KEY, stringToBytes(payload.cloudMintPublicKey));
+              yield* secrets.remove(CLOUD_MINT_KEY_MANIFEST);
+            }),
           );
-          yield* secrets.set(
-            RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
-            stringToBytes(payload.environmentCredential),
-          );
-          yield* secrets.remove(CLOUD_LINK_REVOKED);
-          // Pin first: the followed manifest is bound to the old pin, so a failed write keeps it in force.
-          yield* secrets.set(CLOUD_MINT_PUBLIC_KEY, stringToBytes(payload.cloudMintPublicKey));
-          yield* secrets.remove(CLOUD_MINT_KEY_MANIFEST);
+          if (endpointRuntimeJson !== null) {
+            yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, stringToBytes(endpointRuntimeJson));
+          }
+          // The linked user goes last: it marks a complete link that startup can recover. After a
+          // partial write the machine stays unlinked, recovery skips it, and `--for` can ask again.
+          // A successful explicit relink gets a new epoch, even for the same account.
+          yield* secrets
+            .set(CLOUD_CONNECT_OWNER_LINK_EPOCH, stringToBytes(yield* random.uuidV4()))
+            .pipe(Effect.ignore);
+          yield* secrets.set(CLOUD_LINKED_USER_ID, stringToBytes(payload.cloudUserId));
         }),
-      );
-      if (endpointRuntimeJson !== null) {
-        yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, stringToBytes(endpointRuntimeJson));
-      }
-      // The linked user goes last: it marks a complete link that startup can recover. After a
-      // partial write the machine stays unlinked, recovery skips it, and `--for` can ask again.
-      yield* secrets.set(CLOUD_LINKED_USER_ID, stringToBytes(payload.cloudUserId));
+      ).pipe(withSecrets);
       yield* requestAwarenessCatchUp();
       if (payload.endpointRuntime === null || options?.confirmedOrigin === undefined) {
         return {
@@ -1116,18 +1137,21 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
   /** Keep credentials: clock skew can cause 401s. A relink during the request returns false without marking; accepted registration clears the mark. */
   const markLinkRevoked = (credential: string, cause: RelayRequestError) =>
     endpointRuntime.withLinkStateLock(
-      Effect.gen(function* () {
-        const current = yield* secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET);
-        if (Option.isNone(current) || bytesToString(current.value) !== credential) {
-          return false;
-        }
-        yield* Effect.logWarning(
-          "T3 Connect no longer accepts this environment's link. Link it again to restore remote access.",
-          { cause },
-        );
-        yield* secrets.set(CLOUD_LINK_REVOKED, stringToBytes("true"));
-        return true;
-      }),
+      withCloudOwnerLinkLock(
+        Effect.gen(function* () {
+          const current = yield* secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET);
+          if (Option.isNone(current) || bytesToString(current.value) !== credential) {
+            return false;
+          }
+          yield* invalidateCloudOwnerLink(secrets);
+          yield* secrets.set(CLOUD_LINK_REVOKED, stringToBytes("true"));
+          yield* Effect.logWarning(
+            "T3 Connect no longer accepts this environment's link. Link it again to restore remote access.",
+            { cause },
+          );
+          return true;
+        }),
+      ).pipe(withSecrets),
     );
 
   const registerManagedTunnelRecovery = Effect.fn(
@@ -1198,22 +1222,24 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
     }
     const configJson = bytesToString(runtimeConfig.value);
     const cleared = yield* endpointRuntime.withLinkStateLock(
-      Effect.gen(function* () {
-        const [currentCredential, currentConfig] = yield* Effect.all([
-          secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-          secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG),
-        ]);
-        if (
-          Option.isNone(currentCredential) ||
-          bytesToString(currentCredential.value) !== credential ||
-          Option.isNone(currentConfig) ||
-          bytesToString(currentConfig.value) !== configJson
-        ) {
-          return false;
-        }
-        yield* secrets.remove(CLOUD_LINK_REVOKED);
-        return true;
-      }),
+      withCloudOwnerLinkLock(
+        Effect.gen(function* () {
+          const [currentCredential, currentConfig] = yield* Effect.all([
+            secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+            secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+          ]);
+          if (
+            Option.isNone(currentCredential) ||
+            bytesToString(currentCredential.value) !== credential ||
+            Option.isNone(currentConfig) ||
+            bytesToString(currentConfig.value) !== configJson
+          ) {
+            return false;
+          }
+          yield* secrets.remove(CLOUD_LINK_REVOKED);
+          return true;
+        }),
+      ).pipe(withSecrets),
     );
     if (!cleared) {
       return { status: "superseded" as const };
@@ -1314,24 +1340,26 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       ),
     );
     const stored = yield* endpointRuntime.withLinkStateLock(
-      Effect.gen(function* () {
-        const [currentCredential, currentConfig] = yield* Effect.all([
-          secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-          secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG),
-        ]);
-        if (
-          Option.isNone(currentCredential) ||
-          bytesToString(currentCredential.value) !== credential ||
-          Option.isNone(currentConfig) ||
-          bytesToString(currentConfig.value) !== bytesToString(runtimeConfig.value)
-        ) {
-          return false;
-        }
-        yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, stringToBytes(encoded));
-        yield* secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
-        yield* secrets.remove(CLOUD_LINK_REVOKED);
-        return true;
-      }),
+      withCloudOwnerLinkLock(
+        Effect.gen(function* () {
+          const [currentCredential, currentConfig] = yield* Effect.all([
+            secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+            secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+          ]);
+          if (
+            Option.isNone(currentCredential) ||
+            bytesToString(currentCredential.value) !== credential ||
+            Option.isNone(currentConfig) ||
+            bytesToString(currentConfig.value) !== bytesToString(runtimeConfig.value)
+          ) {
+            return false;
+          }
+          yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, stringToBytes(encoded));
+          yield* secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
+          yield* secrets.remove(CLOUD_LINK_REVOKED);
+          return true;
+        }),
+      ).pipe(withSecrets),
     );
     if (!stored) return false;
     const status = yield* activateManagedTunnelWithRetry(
@@ -1513,28 +1541,33 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
             HostEnrollment.removeLocalHostRequestUnlocked(),
           ).pipe(withSecrets);
           const endpointRuntimeStatus = yield* endpointRuntime.applyConfig(null);
-          yield* Effect.all(
-            [
-              secrets.remove(CLOUD_LINKED_USER_ID),
-              secrets.remove(RELAY_URL_SECRET),
-              secrets.remove(RELAY_ISSUER_SECRET),
-              secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-              // Pin before manifest: verification reads them in the other order (CloudMintKeys.ts).
-              mintKeys.replaceLink(
-                secrets
-                  .remove(CLOUD_MINT_PUBLIC_KEY)
-                  .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
-              ),
-              secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
-              secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
-              secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
-              secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),
-              secrets.remove(HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET),
-              secrets.remove(CLOUD_LINK_REVOKED),
-            ],
-            { concurrency: 10 },
-            // Also when the caller gives up: once the credential may be gone, its owed activity goes.
-          ).pipe(Effect.ensuring(forgetAwarenessLink));
+          yield* withCloudOwnerLinkLock(
+            Effect.gen(function* () {
+              yield* invalidateCloudOwnerLink(secrets);
+              yield* Effect.all(
+                [
+                  secrets.remove(CLOUD_LINKED_USER_ID),
+                  secrets.remove(RELAY_URL_SECRET),
+                  secrets.remove(RELAY_ISSUER_SECRET),
+                  secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+                  // Pin before manifest: verification reads them in the other order (CloudMintKeys.ts).
+                  mintKeys.replaceLink(
+                    secrets
+                      .remove(CLOUD_MINT_PUBLIC_KEY)
+                      .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
+                  ),
+                  secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+                  secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
+                  secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
+                  secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),
+                  secrets.remove(HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET),
+                  secrets.remove(CLOUD_LINK_REVOKED),
+                ],
+                { concurrency: 10 },
+                // Also when the caller gives up: once the credential may be gone, its owed activity goes.
+              ).pipe(Effect.ensuring(forgetAwarenessLink));
+            }),
+          ).pipe(withSecrets);
           yield* setCliDesiredCloudLink(false).pipe(withSecrets);
           return {
             hostRequest,
@@ -1762,8 +1795,46 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         proof: responseProof,
       } satisfies RelayEnvironmentHealthResponse;
     },
+    (effect) => endpointRuntime.withLinkStateLock(withCloudOwnerLinkLock(effect).pipe(withSecrets)),
     Effect.catchIf(ServerSecretStore.isSecretStoreError, internalError("answer-health")),
   );
+
+  const resolveConnectOwnerScope: NonNullable<CloudLink["Service"]["resolveConnectOwnerScope"]> = (
+    session,
+  ) =>
+    endpointRuntime
+      .withLinkStateLock(
+        withCloudOwnerLinkLock(
+          Effect.gen(function* () {
+            if (!session.proofKeyThumbprint || secrets.directory === undefined) return null;
+            const [issuer, fallback, subject, epoch, revoked] = yield* Effect.all([
+              secrets.get(RELAY_ISSUER_SECRET),
+              secrets.get(RELAY_URL_SECRET),
+              secrets.get(CLOUD_LINKED_USER_ID),
+              secrets.get(CLOUD_CONNECT_OWNER_LINK_EPOCH),
+              secrets.get(CLOUD_LINK_REVOKED),
+            ]);
+            if (Option.isSome(revoked) || Option.isNone(subject) || Option.isNone(epoch))
+              return null;
+            const relayIssuer = Option.isSome(issuer) ? issuer : fallback;
+            if (Option.isNone(relayIssuer)) return null;
+            if (!environmentAuth.readCloudConnectOwnerProvenance) return null;
+            const provenance = yield* environmentAuth.readCloudConnectOwnerProvenance(session);
+            return resolveCurrentCloudOwnerScope(
+              provenance,
+              {
+                issuer: normalizeRelayIssuer(bytesToString(relayIssuer.value)),
+                cloudUserId: bytesToString(subject.value),
+                environmentId: yield* environment.getEnvironmentId,
+                linkEpoch: bytesToString(epoch.value),
+                revoked: false,
+              },
+              session.proofKeyThumbprint,
+            );
+          }),
+        ).pipe(withSecrets),
+      )
+      .pipe(Effect.orElseSucceed(() => null));
 
   const mintCredential = Effect.fn("environment.cloud.mintCredential")(
     function* (request: RelayCloudMintCredentialRequest) {
@@ -1826,9 +1897,34 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.catch(internalError("issue-credential")),
       );
+      // A pre-existing link may acquire an epoch only from this verified, single-use mint.
+      // Legacy grants/sessions are never backfilled; a reused pending legacy grant stays legacy.
+      const cloudOwnerProvenance = yield* Effect.gen(function* () {
+        const revoked = yield* secrets.get(CLOUD_LINK_REVOKED);
+        if (
+          Option.isSome(revoked) ||
+          secrets.directory === undefined ||
+          !/^[A-Za-z0-9_-]{43}$/.test(proof.clientProofKeyThumbprint)
+        )
+          return null;
+        const existing = yield* secrets.get(CLOUD_CONNECT_OWNER_LINK_EPOCH);
+        const linkEpoch = Option.isSome(existing)
+          ? bytesToString(existing.value)
+          : yield* random.uuidV4();
+        if (Option.isNone(existing))
+          yield* secrets.set(CLOUD_CONNECT_OWNER_LINK_EPOCH, stringToBytes(linkEpoch));
+        return createVerifiedMintOwnerProvenance({
+          issuer: normalizeRelayIssuer(relayIssuer),
+          subject: proof.sub,
+          environmentId,
+          proofKeyThumbprint: proof.clientProofKeyThumbprint,
+          linkEpoch,
+        });
+      }).pipe(Effect.orElseSucceed(() => null));
       const issued = yield* environmentAuth.issueConnectCredential({
         proofKeyThumbprint: proof.clientProofKeyThumbprint,
         requireApproval: settings.requireConnectDeviceApproval,
+        ...(cloudOwnerProvenance ? { cloudOwnerProvenance } : {}),
       });
       const responsePayload = {
         iss: `t3-env:${environmentId}`,
@@ -1861,6 +1957,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         proof: responseProof,
       } satisfies RelayEnvironmentMintResponse;
     },
+    (effect) => endpointRuntime.withLinkStateLock(withCloudOwnerLinkLock(effect).pipe(withSecrets)),
     Effect.catchIf(ServerSecretStore.isSecretStoreError, internalError("issue-credential")),
   );
 
@@ -1889,6 +1986,9 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       updateLiveActivityPreference: refused,
       answerHealthRequest: refused,
       mintCredential: refused,
+      resolveConnectOwnerScope: Effect.fn("CloudLink.resolveConnectOwnerScopeDisabled")(() =>
+        Effect.succeed(null),
+      ),
       reconcileDesiredLinkIfStillDesired: notDesired,
       linkFromHostRequest: refused,
       registerManagedTunnelRecovery: notLinked,
@@ -1907,6 +2007,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
     updateLiveActivityPreference,
     answerHealthRequest,
     mintCredential,
+    resolveConnectOwnerScope,
     reconcileDesiredLinkIfStillDesired,
     linkFromHostRequest,
     registerManagedTunnelRecovery,

@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { invalidateCloudOwnerLink, withCloudOwnerLinkLock } from "./CloudOwnerLinkLock.ts";
 import {
   AGENT_ACTIVITY_PENDING_REMOVALS_SECRET,
   CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
@@ -55,50 +56,56 @@ export const setCliDesiredCloudLink = Effect.fn("cloud.cli_state.set_desired")(f
   }
 });
 
-export const dropRevokedCloudLink = Effect.gen(function* () {
-  const secrets = yield* ServerSecretStore.ServerSecretStore;
-  if (Option.isNone(yield* secrets.get(CLOUD_LINK_REVOKED))) {
-    return false;
-  }
-  yield* Effect.all(
-    [
-      secrets.remove(CLOUD_LINKED_USER_ID),
-      secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-      // Pin before manifest: verification reads them in the other order (CloudMintKeys.ts).
-      secrets
-        .remove(CLOUD_MINT_PUBLIC_KEY)
-        .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
-      secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
-      secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
-      secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),
-    ],
-    { concurrency: "unbounded" },
-  );
-  // Last, so a failed removal above leaves the mark for the next attempt.
-  yield* secrets.remove(CLOUD_LINK_REVOKED);
-  return true;
-});
+export const dropRevokedCloudLink = withCloudOwnerLinkLock(
+  Effect.gen(function* () {
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    if (Option.isNone(yield* secrets.get(CLOUD_LINK_REVOKED))) {
+      return false;
+    }
+    yield* invalidateCloudOwnerLink(secrets);
+    yield* Effect.all(
+      [
+        secrets.remove(CLOUD_LINKED_USER_ID),
+        secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+        // Pin before manifest: verification reads them in the other order (CloudMintKeys.ts).
+        secrets
+          .remove(CLOUD_MINT_PUBLIC_KEY)
+          .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
+        secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+        secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
+        secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),
+      ],
+      { concurrency: "unbounded" },
+    );
+    // Last, so a failed removal above leaves the mark for the next attempt.
+    yield* secrets.remove(CLOUD_LINK_REVOKED);
+    return true;
+  }),
+);
 
-export const clearPersistedCloudLink = Effect.gen(function* () {
-  const secrets = yield* ServerSecretStore.ServerSecretStore;
-  yield* Effect.all(
-    [
-      secrets.remove(CLOUD_CLI_DESIRED_LINK_SECRET),
-      secrets.remove(CLOUD_LINKED_USER_ID),
-      secrets.remove(RELAY_URL_SECRET),
-      secrets.remove(RELAY_ISSUER_SECRET),
-      secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-      // Pin before manifest: verification reads them in the other order (CloudMintKeys.ts).
-      secrets
-        .remove(CLOUD_MINT_PUBLIC_KEY)
-        .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
-      secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
-      secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
-      secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
-      secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),
-      secrets.remove(HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET),
-      secrets.remove(CLOUD_LINK_REVOKED),
-    ],
-    { concurrency: "unbounded" },
-  );
-});
+export const clearPersistedCloudLink = withCloudOwnerLinkLock(
+  Effect.gen(function* () {
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    yield* invalidateCloudOwnerLink(secrets);
+    yield* Effect.all(
+      [
+        secrets.remove(CLOUD_CLI_DESIRED_LINK_SECRET),
+        secrets.remove(CLOUD_LINKED_USER_ID),
+        secrets.remove(RELAY_URL_SECRET),
+        secrets.remove(RELAY_ISSUER_SECRET),
+        secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+        // Pin before manifest: verification reads them in the other order (CloudMintKeys.ts).
+        secrets
+          .remove(CLOUD_MINT_PUBLIC_KEY)
+          .pipe(Effect.andThen(secrets.remove(CLOUD_MINT_KEY_MANIFEST))),
+        secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+        secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
+        secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
+        secrets.remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET),
+        secrets.remove(HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET),
+        secrets.remove(CLOUD_LINK_REVOKED),
+      ],
+      { concurrency: "unbounded" },
+    );
+  }),
+);
