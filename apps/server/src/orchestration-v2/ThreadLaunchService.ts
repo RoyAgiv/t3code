@@ -1597,7 +1597,10 @@ const make = Effect.gen(function* () {
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
       if (isReservedMacsConnectCommandId(request.commandId)) {
-        return yield* mapError(request, "resolve-project")("Reserved Macs Connect command ID is not accepted for mutations.");
+        return yield* mapError(
+          request,
+          "resolve-project",
+        )("Reserved Macs Connect command ID is not accepted for mutations.");
       }
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.

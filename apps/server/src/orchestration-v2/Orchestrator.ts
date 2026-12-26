@@ -19836,7 +19836,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     if (isReservedMacsConnectCommandId(command.commandId)) {
       return yield* new OrchestratorCommandRejectedError({
-        commandId: command.commandId, commandType: command.type,
+        commandId: command.commandId,
+        commandType: command.type,
         cause: "Reserved Macs Connect command ID is not accepted for mutations.",
       });
     }
@@ -20304,7 +20305,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
     if (isReservedMacsConnectCommandId(command.commandId)) {
       return yield* new OrchestratorCommandRejectedError({
-        commandId: command.commandId, commandType: command.type,
+        commandId: command.commandId,
+        commandType: command.type,
         cause: "Reserved Macs Connect command ID is not accepted for mutations.",
       });
     }

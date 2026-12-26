@@ -59,7 +59,9 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
 const OrchestratorMcpTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
-const HistoricalOrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(256))
+const HistoricalOrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(256),
+)
   .check(
     Schema.makeFilter((value) =>
       hasOnlyPairedSurrogates(value)
@@ -69,8 +71,10 @@ const HistoricalOrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Sch
   )
   .annotate({ description: "Reuse it to retry the same call. A new call gets a new key." });
 export const OrchestratorMcpClientRequestId = HistoricalOrchestratorMcpClientRequestId.check(
-  Schema.makeFilter((value) =>
-    !isReservedMacsConnectCommandId(value) || "Reserved Macs Connect command ID is not accepted for mutations.",
+  Schema.makeFilter(
+    (value) =>
+      !isReservedMacsConnectCommandId(value) ||
+      "Reserved Macs Connect command ID is not accepted for mutations.",
   ),
 );
 

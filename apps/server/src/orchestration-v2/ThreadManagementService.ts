@@ -947,11 +947,13 @@ const make = Effect.gen(function* () {
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
     if (isReservedMacsConnectCommandId(command.commandId)) {
-      return Effect.fail(new Orchestrator.OrchestratorCommandRejectedError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: "Reserved Macs Connect command ID is not accepted for mutations.",
-      }));
+      return Effect.fail(
+        new Orchestrator.OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Reserved Macs Connect command ID is not accepted for mutations.",
+        }),
+      );
     }
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),

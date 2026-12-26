@@ -144,7 +144,8 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
 ) {
   if (isReservedMacsConnectCommandId(incoming.commandId)) {
     return yield* new Orchestrator.OrchestratorCommandRejectedError({
-      commandId: incoming.commandId, commandType: incoming.type,
+      commandId: incoming.commandId,
+      commandType: incoming.type,
       cause: "Reserved Macs Connect command ID is not accepted for mutations.",
     });
   }
@@ -349,7 +350,8 @@ export const makeAttachmentSender = Effect.gen(function* () {
   }: ThreadManagement.ThreadManagementSendInput & { readonly retryable: boolean }) {
     if (isReservedMacsConnectCommandId(input.commandId)) {
       return yield* new Orchestrator.OrchestratorCommandRejectedError({
-        commandId: input.commandId, commandType: "message.dispatch",
+        commandId: input.commandId,
+        commandType: "message.dispatch",
         cause: "Reserved Macs Connect command ID is not accepted for mutations.",
       });
     }

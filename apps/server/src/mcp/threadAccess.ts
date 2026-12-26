@@ -2,7 +2,13 @@ import type {
   ProjectionRecordField,
   ProjectionRecordFilter,
 } from "../orchestration-v2/ProjectionStore.ts";
-import { CommandId, EnvironmentId, ThreadId, isReservedMacsConnectCommandId, type ProjectId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  ThreadId,
+  isReservedMacsConnectCommandId,
+  type ProjectId,
+} from "@t3tools/contracts/baseSchemas";
 import {
   isProviderNativeSubagentThread,
   type OrchestrationV2ThreadShell,
@@ -431,10 +437,12 @@ export const historicalLaunchCommandId = Effect.fn("mcp.historicalLaunchCommandI
 
 export const assertOrdinaryClientRequestId = (key: string | undefined) =>
   isReservedMacsConnectCommandId(key)
-    ? Effect.fail(new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: "Reserved Macs Connect command ID is not accepted for mutations.",
-      }))
+    ? Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Reserved Macs Connect command ID is not accepted for mutations.",
+        }),
+      )
     : Effect.void;
 
 export const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (

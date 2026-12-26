@@ -2169,9 +2169,13 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const requestKey = (clientRequestId: string | undefined): Effect.Effect<string, OrchestratorMcpFailure> =>
+  const requestKey = (
+    clientRequestId: string | undefined,
+  ): Effect.Effect<string, OrchestratorMcpFailure> =>
     assertOrdinaryClientRequestId(clientRequestId).pipe(
-      Effect.andThen(clientRequestId === undefined ? random.uuidV4() : Effect.succeed(clientRequestId)),
+      Effect.andThen(
+        clientRequestId === undefined ? random.uuidV4() : Effect.succeed(clientRequestId),
+      ),
     );
 
   const taskNotFound = Effect.fn("OrchestratorMcpService.taskNotFound")(function* (
