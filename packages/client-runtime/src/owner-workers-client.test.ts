@@ -3,6 +3,7 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchem
 import { OrchestrationV2CreateWorkersInput } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 import {
+  isCurrentOwnerWorkersReceipt,
   ownerWorkersLocalCanStart,
   registerOwnerWorkersPort,
   submitOwnerWorkers,
@@ -56,9 +57,11 @@ function fixture() {
   const marker: OwnerWorkersLocalMarker = {
     read: async (id) => modes.get(id) ?? "absent",
     reserve: async (id, mode) => {
-      if (modes.has(id) && modes.get(id) !== mode) return false;
+      const previous = modes.get(id);
+      if (previous !== undefined && previous !== mode) return "conflict";
+      if (previous !== undefined) return "existing";
       modes.set(id, mode);
-      return true;
+      return "created";
     },
   };
   const port: OwnerWorkersClientPort = {
@@ -179,5 +182,178 @@ describe("owner Workers client authority", () => {
     });
     expect(f.calls).not.toContain("create");
     registerOwnerWorkersPort(null);
+  });
+
+  it("holds a command when registration changes during history lookup, and only resumes its original journal", async () => {
+    const first = fixture(),
+      second = fixture();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const oldPort = {
+      ...first.port,
+      workerReceipt: async (intent: Parameters<OwnerWorkersClientPort["workerReceipt"]>[0]) => {
+        entered.resolve();
+        await release.promise;
+        return first.port.workerReceipt(intent);
+      },
+    };
+    registerOwnerWorkersPort(oldPort);
+    const pending = submitOwnerWorkers(draft, first.marker);
+    await entered.promise;
+    registerOwnerWorkersPort(second.port);
+    expect(await submitOwnerWorkers(draft, first.marker)).toMatchObject({ reason: "pending" });
+    expect(await ownerWorkersLocalCanStart(draft.draftId, first.marker)).toBe(false);
+    release.resolve();
+    expect(await pending).toMatchObject({ reason: "owner_registration_changed" });
+    expect(first.modes.get(draft.draftId)).toBe("workers");
+    expect(first.calls).not.toContain("create");
+    expect(await submitOwnerWorkers(draft, first.marker)).toMatchObject({
+      reason: "receipt_unknown",
+    });
+    expect(second.calls).toEqual(["read"]);
+    registerOwnerWorkersPort(first.port);
+    expect(await submitOwnerWorkers(draft, first.marker)).toMatchObject({
+      reason: "receipt_unknown",
+    });
+    expect(await submitOwnerWorkers(draft, first.marker)).toEqual(accepted);
+    expect(first.calls.filter((call) => call === "create")).toHaveLength(1);
+    registerOwnerWorkersPort(null);
+  });
+
+  it("does not adopt a delayed create after unregister, and reconciles the same original command", async () => {
+    const f = fixture();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const port = {
+      ...f.port,
+      createWorkers: async () => {
+        f.calls.push("create");
+        f.setReceipt(accepted);
+        entered.resolve();
+        await release.promise;
+        return accepted;
+      },
+    };
+    registerOwnerWorkersPort(port);
+    const pending = submitOwnerWorkers(draft, f.marker);
+    await entered.promise;
+    registerOwnerWorkersPort(null);
+    release.resolve();
+    expect(await pending).toMatchObject({ reason: "owner_registration_changed" });
+    expect(await ownerWorkersLocalCanStart(draft.draftId, f.marker)).toBe(false);
+    registerOwnerWorkersPort(port);
+    const result = await submitOwnerWorkers(draft, f.marker);
+    expect(result).toEqual(accepted);
+    expect(f.calls.filter((call) => call === "create")).toHaveLength(1);
+    if (result.status !== "accepted") throw Error("expected original receipt");
+    expect(isCurrentOwnerWorkersReceipt(result.receipt)).toBe(true);
+    registerOwnerWorkersPort(null);
+  });
+
+  it("invalidates old receipt snapshots at UI adoption even after the same port is re-registered", async () => {
+    const f = fixture();
+    registerOwnerWorkersPort(f.port);
+    await submitOwnerWorkers(draft, f.marker);
+    const first = await submitOwnerWorkers(draft, f.marker);
+    if (first.status !== "accepted") throw Error("expected original receipt");
+    expect(isCurrentOwnerWorkersReceipt(first.receipt)).toBe(true);
+    expect(isCurrentOwnerWorkersReceipt(accepted.receipt)).toBe(false);
+    registerOwnerWorkersPort(null);
+    expect(isCurrentOwnerWorkersReceipt(first.receipt)).toBe(false);
+    registerOwnerWorkersPort(f.port);
+    const second = await submitOwnerWorkers(draft, f.marker);
+    if (second.status !== "accepted") throw Error("expected original receipt");
+    expect(isCurrentOwnerWorkersReceipt(first.receipt)).toBe(false);
+    expect(isCurrentOwnerWorkersReceipt(second.receipt)).toBe(true);
+    expect(second.receipt).not.toBe(first.receipt);
+    expect(f.calls.filter((call) => call === "create")).toHaveLength(1);
+    registerOwnerWorkersPort(null);
+  });
+
+  it("stops before the next remote effect after registration changes at each awaited journal stage", async () => {
+    for (const stage of ["read", "resolve", "remember", "readback"] as const) {
+      const f = fixture();
+      let reads = 0;
+      registerOwnerWorkersPort({
+        ...f.port,
+        readIntent: async (id) => {
+          const result = await f.port.readIntent(id);
+          reads++;
+          if ((stage === "read" && reads === 1) || (stage === "readback" && reads === 2))
+            registerOwnerWorkersPort(null);
+          return result;
+        },
+        resolveProject: async (reference) => {
+          const result = await f.port.resolveProject(reference);
+          if (stage === "resolve") registerOwnerWorkersPort(null);
+          return result;
+        },
+        rememberIntent: async (id, saved) => {
+          const result = await f.port.rememberIntent(id, saved);
+          if (stage === "remember") registerOwnerWorkersPort(null);
+          return result;
+        },
+      });
+      expect(await submitOwnerWorkers(draft, f.marker)).toMatchObject({
+        reason: "owner_registration_changed",
+      });
+      expect(f.calls).not.toContain("receipt");
+      expect(f.calls).not.toContain("create");
+      expect(f.modes.get(draft.draftId)).toBe("workers");
+    }
+  });
+
+  it("never converts a stale explicit-local reservation into permission from a different registration", async () => {
+    const first = fixture(),
+      second = fixture();
+    registerOwnerWorkersPort({
+      ...first.port,
+      reserveExplicitLocal: async (id) => {
+        const result = await first.port.reserveExplicitLocal(id);
+        registerOwnerWorkersPort(second.port);
+        return result;
+      },
+    });
+    expect(await ownerWorkersLocalCanStart("explicit-local", first.marker)).toBe(false);
+    expect(first.modes.get("explicit-local")).toBe("macbook");
+    expect(await ownerWorkersLocalCanStart("explicit-local", first.marker)).toBe(true);
+    registerOwnerWorkersPort(null);
+    expect(await ownerWorkersLocalCanStart("unused-explicit-local", first.marker)).toBe(true);
+  });
+
+  it("uses atomic reservation outcome rather than a stale pre-read when another tab won the same mode", async () => {
+    const f = fixture();
+    registerOwnerWorkersPort(f.port);
+    const marker: OwnerWorkersLocalMarker = {
+      read: async () => "absent",
+      reserve: async (id, mode) => {
+        // Another tab wins after a stale read and before this lock is acquired.
+        f.modes.set(id, mode);
+        return f.marker.reserve(id, mode);
+      },
+    };
+    expect(await submitOwnerWorkers(draft, marker)).toMatchObject({ reason: "receipt_unknown" });
+    expect(f.calls).toEqual(["read"]);
+    expect(f.modes.get(draft.draftId)).toBe("workers");
+    expect(await ownerWorkersLocalCanStart(draft.draftId, f.marker)).toBe(false);
+    registerOwnerWorkersPort(null);
+  });
+
+  it("distinguishes newly created, already reserved, opposite mode and unknown marker outcomes", async () => {
+    const f = fixture();
+    expect(await f.marker.reserve("shared", "workers")).toBe("created");
+    expect(await f.marker.reserve("shared", "workers")).toBe("existing");
+    expect(await f.marker.reserve("shared", "macbook")).toBe("conflict");
+    registerOwnerWorkersPort(f.port);
+    const unknown: OwnerWorkersLocalMarker = {
+      read: async () => "unknown",
+      reserve: async () => "unknown",
+    };
+    expect(await submitOwnerWorkers(draft, unknown)).toMatchObject({ reason: "receipt_unknown" });
+    expect(f.calls).toEqual([]);
+    expect(await ownerWorkersLocalCanStart("unknown", unknown)).toBe(false);
+    registerOwnerWorkersPort(null);
+    expect(await ownerWorkersLocalCanStart("explicit-local", f.marker)).toBe(true);
+    expect(await ownerWorkersLocalCanStart("explicit-local", f.marker)).toBe(true);
   });
 });

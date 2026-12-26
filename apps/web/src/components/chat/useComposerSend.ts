@@ -80,6 +80,7 @@ import { planAdvanceToNextThread } from "../../advanceToNextThread";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import {
+  isCurrentOwnerWorkersReceipt,
   ownerWorkersLocalCanStart,
   submitOwnerWorkers,
 } from "@t3tools/client-runtime/owner-workers-client";
@@ -587,7 +588,7 @@ export function useComposerSend(input: ComposerSendInput) {
         }
         const unchanged =
           finishWatching() === "ready" && currentRouteThreadKeyRef.current === routeThreadKey;
-        if (result.status !== "accepted") {
+        if (result.status !== "accepted" || !isCurrentOwnerWorkersReceipt(result.receipt)) {
           toastManager.add({
             type: "warning",
             title: m(msg("Automatic workers unavailable")),

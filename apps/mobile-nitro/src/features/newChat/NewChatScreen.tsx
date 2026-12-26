@@ -1,3 +1,4 @@
+import { isCurrentOwnerWorkersReceipt } from "@t3tools/client-runtime/owner-workers-client";
 import { useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -350,6 +351,17 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
         return result.failure;
       }
       const acceptedThread = result.acceptedThread;
+      if (
+        acceptedThread &&
+        (!result.ownerWorkersReceipt || !isCurrentOwnerWorkersReceipt(result.ownerWorkersReceipt))
+      ) {
+        setSubmitting(false);
+        return m(
+          msg(
+            "Automatic workers unavailable. Your draft is unchanged; retry it to check its status.",
+          ),
+        );
+      }
       if (!acceptedThread && (result.queued || environmentId === null)) {
         navigation.goBack();
       } else {

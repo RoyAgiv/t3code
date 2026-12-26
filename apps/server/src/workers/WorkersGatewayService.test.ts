@@ -1,12 +1,17 @@
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { AuthSessionId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   OrchestrationV2CreateWorkersInput,
   OrchestrationV2WorkerReceiptInput,
 } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
+import * as Effect from "effect/Effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import {
+  createCloudLinkWorkersGateway,
+  createCloudLinkWorkersIdentityVerifier,
+} from "./CloudLinkWorkersGateway.ts";
 import {
   WorkersGatewayService,
   WorkersUnauthorizedError,
@@ -469,5 +474,155 @@ describe("workers gateway service", () => {
       status: "uncertain",
       reason: "receipt_unknown",
     });
+  });
+});
+
+describe("current CloudLink Workers identity composition", () => {
+  const owner = "t3-cloud-owner-v1:" + "a".repeat(64);
+  const deviceA = session({
+    subject: "cloud-connect",
+    method: "dpop-access-token",
+    proofKeyThumbprint: "A".repeat(43),
+  });
+  const deviceB = session({
+    sessionId: AuthSessionId.make("session-2"),
+    subject: "cloud-connect",
+    method: "dpop-access-token",
+    proofKeyThumbprint: "B".repeat(43),
+  });
+  const currentCloud = () => {
+    // Synthetic identity provider only. Real CloudLink's signed mint, active
+    // session, current trusted device/relink epoch are tested in CloudLink.test.
+    const active = new Set([deviceA.sessionId, deviceB.sessionId]);
+    const resolveConnectOwnerScope = vi.fn((candidate: AuthenticatedSession) =>
+      Effect.sync(() => (active.has(candidate.sessionId) ? owner : null)),
+    );
+    return { active, link: { resolveConnectOwnerScope } };
+  };
+
+  it("remains unavailable without independent transport/custody/mapping or resolver", () => {
+    const { link } = currentCloud();
+    const { deps } = harness();
+    expect(createCloudLinkWorkersGateway(link, Effect.runPromise)).toBeUndefined();
+    expect(createCloudLinkWorkersGateway({}, Effect.runPromise, deps)).toBeUndefined();
+    expect(link.resolveConnectOwnerScope).not.toHaveBeenCalled();
+  });
+
+  it("uses only fresh CloudLink identity for current DPoP sessions, not generic or local identity", async () => {
+    const { active, link } = currentCloud();
+    const verifier = createCloudLinkWorkersIdentityVerifier(link, Effect.runPromise);
+    expect(await verifier.verify(deviceA)).toBe(owner);
+    expect(await verifier.verify(deviceB)).toBe(owner);
+    expect(await verifier.verify(session())).toBeNull();
+    expect(await verifier.verify({ ...deviceA, subject: "local-owner" })).toBeNull();
+    expect(await verifier.verify({ ...deviceA, proofKeyThumbprint: "bad" })).toBeNull();
+    active.delete(deviceA.sessionId);
+    expect(await verifier.verify(deviceA)).toBeNull();
+    expect(await verifier.verify(deviceB)).toBe(owner);
+    expect(link.resolveConnectOwnerScope).toHaveBeenCalledTimes(4);
+  });
+
+  it("denies revocation while canonical history or mapping is awaited before create", async () => {
+    for (const stage of ["history", "mapping"] as const) {
+      const { active, link } = currentCloud();
+      const { deps, create, receipt, candidatesFor } = harness();
+      if (stage === "history") {
+        receipt.mockImplementationOnce(async (key) => {
+          active.delete(deviceA.sessionId);
+          return { ...key, state: "verified_absent", historyVerified: true };
+        });
+      } else {
+        candidatesFor.mockImplementationOnce(async () => {
+          active.delete(deviceA.sessionId);
+          return [
+            {
+              host: "worker-a",
+              environmentId: "env-a",
+              nativeProjectId: "project-a",
+              placement: "worker" as const,
+            },
+          ];
+        });
+      }
+      const service = createCloudLinkWorkersGateway(link, Effect.runPromise, deps)!;
+      await expect(service.createWorkers(deviceA, input)).rejects.toBeInstanceOf(
+        WorkersUnauthorizedError,
+      );
+      expect(create).not.toHaveBeenCalled();
+      if (stage === "history") expect(candidatesFor).not.toHaveBeenCalled();
+    }
+  });
+
+  it("does not disclose a pending result after a coalesced requester's own identity is revoked", async () => {
+    const { active, link } = currentCloud();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const joined = Promise.withResolvers<void>();
+    const { deps, create } = harness(async (_wire, intent, persist) => {
+      entered.resolve();
+      await release.promise;
+      const witness = accepted(intent);
+      persist(witness);
+      return witness;
+    });
+    const originalResolve = link.resolveConnectOwnerScope.getMockImplementation()!;
+    link.resolveConnectOwnerScope.mockImplementation((candidate) =>
+      originalResolve(candidate).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            if (candidate.sessionId === deviceB.sessionId) joined.resolve();
+          }),
+        ),
+      ),
+    );
+    const service = createCloudLinkWorkersGateway(link, Effect.runPromise, deps)!;
+    const original = service.createWorkers(deviceA, input);
+    await entered.promise;
+    const observer = service.createWorkers(deviceB, input);
+    const denied = expect(observer).rejects.toBeInstanceOf(WorkersUnauthorizedError);
+    await joined.promise;
+    active.delete(deviceB.sessionId);
+    release.resolve();
+    await expect(original).resolves.toEqual(expectedAccepted);
+    await denied;
+    expect(create).toHaveBeenCalledTimes(1);
+    await expect(service.workerReceipt(deviceA, input)).resolves.toEqual(expectedAccepted);
+    await expect(service.workerReceipt(deviceB, input)).rejects.toBeInstanceOf(
+      WorkersUnauthorizedError,
+    );
+  });
+
+  it("withholds an accepted result when the initiating session is revoked during transport, preserving original receipt for a legitimate device", async () => {
+    const { active, link } = currentCloud();
+    const { deps, create } = harness(async (_wire, intent, persist) => {
+      const witness = accepted(intent);
+      persist(witness);
+      active.delete(deviceA.sessionId);
+      return witness;
+    });
+    const service = createCloudLinkWorkersGateway(link, Effect.runPromise, deps)!;
+    await expect(service.createWorkers(deviceA, input)).rejects.toBeInstanceOf(
+      WorkersUnauthorizedError,
+    );
+    await expect(service.createWorkers(deviceB, input)).resolves.toEqual(expectedAccepted);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("withholds a historical receipt when its read-scoped requester is revoked during lookup", async () => {
+    const { active, link } = currentCloud();
+    const { deps, create, receipt } = harness();
+    const service = createCloudLinkWorkersGateway(link, Effect.runPromise, deps)!;
+    await service.createWorkers(deviceA, input);
+    const originalReceipt = receipt.getMockImplementation()!;
+    receipt.mockImplementationOnce(async (key) => {
+      const result = await originalReceipt(key);
+      active.delete(deviceA.sessionId);
+      return result;
+    });
+    await expect(service.workerReceipt(deviceA, input)).rejects.toBeInstanceOf(
+      WorkersUnauthorizedError,
+    );
+    await expect(service.workerReceipt(deviceB, input)).resolves.toEqual(expectedAccepted);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 });

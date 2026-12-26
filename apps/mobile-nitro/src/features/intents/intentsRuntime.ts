@@ -1,3 +1,4 @@
+import { isCurrentOwnerWorkersReceipt } from "@t3tools/client-runtime/owner-workers-client";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   EnvironmentId,
@@ -197,6 +198,14 @@ async function perform(request: IntentRequest, expiresAt: number | undefined): P
         tracksGitRepositories: (project.trackedFolders?.length ?? 0) > 0,
       });
       if (started.failure !== null) return { ok: false, message: started.failure };
+      if (
+        started.acceptedThread &&
+        (!started.ownerWorkersReceipt || !isCurrentOwnerWorkersReceipt(started.ownerWorkersReceipt))
+      )
+        return {
+          ok: false,
+          message: m(msg("Resolve the original Workers draft before changing placement.")),
+        };
       if (!started.queued)
         openAppLink({
           kind: "thread",

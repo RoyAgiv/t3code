@@ -326,6 +326,7 @@ import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import type { WorkersGatewayService } from "./workers/WorkersGatewayService.ts";
+import { resolveProvisionedWorkersGateway } from "./workers/WorkersGatewayProvisioning.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as RpcInstrumentation from "./observability/RpcInstrumentation.ts";
@@ -5369,6 +5370,9 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
+    // One optional server-lifetime gateway preserves process-local coalescing.
+    // No implicit transport or owner is constructed when provisioning is absent.
+    const workersGateway = yield* resolveProvisionedWorkersGateway();
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
@@ -5383,6 +5387,7 @@ export const layer = Layer.unwrap(
                   reportProfiles,
                   connection.settingsClient,
                   connection.directFileAttachments,
+                  workersGateway,
                 ),
               ),
             ).pipe(

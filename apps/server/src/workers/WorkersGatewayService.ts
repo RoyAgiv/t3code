@@ -324,6 +324,15 @@ export class WorkersGatewayService {
     return owner;
   }
 
+  async #assertCurrentOwner(
+    session: AuthenticatedSession,
+    scope: AuthEnvironmentScope,
+    owner: string,
+  ): Promise<void> {
+    if ((await this.#ownerFor(session, scope)) !== owner)
+      throw new WorkersUnauthorizedError({ cause: new Error("owner identity changed") });
+  }
+
   async #lookup(key: WorkersAuthorityKey): Promise<AuthorityObservation> {
     try {
       return await observe(
@@ -340,11 +349,13 @@ export class WorkersGatewayService {
   }
 
   async #createOrRecover(
+    session: AuthenticatedSession,
     key: WorkersAuthorityIntent,
     input: OrchestrationV2CreateWorkersInput,
   ): Promise<OrchestrationV2WorkersOutcome> {
     // Every attempt, including the first after restart, reconciles history.
     const prior = await this.#lookup(key);
+    await this.#assertCurrentOwner(session, AuthOrchestrationOperateScope, key.ownerAccountId);
     if (prior.state !== "absent") return outcomeFor(prior, key.commandId, key.intentFingerprint);
     let enrolled;
     try {
@@ -387,6 +398,9 @@ export class WorkersGatewayService {
       ...(input.modelSelection === undefined ? {} : { Model_Selection: input.modelSelection }),
       Command_Id: input.commandId,
     };
+    // Check the actual requesting session again, after all asynchronous history/mapping work.
+    // This is not a remote dispatch grant: the transport's authenticated receiver must independently fence its authority.
+    await this.#assertCurrentOwner(session, AuthOrchestrationOperateScope, key.ownerAccountId);
     let raw: unknown;
     try {
       raw = await this.#deps.transport.create(wire, key);
@@ -411,14 +425,19 @@ export class WorkersGatewayService {
     const key = { ownerAccountId, commandId: input.commandId, intentFingerprint };
     const localKey = JSON.stringify([ownerAccountId, input.commandId]);
     const inFlight = this.#inflight.get(localKey);
-    if (inFlight)
-      return inFlight.fingerprint === intentFingerprint
-        ? inFlight.operation
-        : { status: "rejected", commandId: input.commandId, reason: "intent_conflict" };
-    const operation = this.#createOrRecover(key, input);
+    if (inFlight) {
+      if (inFlight.fingerprint !== intentFingerprint)
+        return { status: "rejected", commandId: input.commandId, reason: "intent_conflict" };
+      const result = await inFlight.operation;
+      await this.#assertCurrentOwner(session, AuthOrchestrationOperateScope, ownerAccountId);
+      return result;
+    }
+    const operation = this.#createOrRecover(session, key, input);
     this.#inflight.set(localKey, { fingerprint: intentFingerprint, operation });
     try {
-      return await operation;
+      const result = await operation;
+      await this.#assertCurrentOwner(session, AuthOrchestrationOperateScope, ownerAccountId);
+      return result;
     } finally {
       if (this.#inflight.get(localKey)?.operation === operation) this.#inflight.delete(localKey);
     }
@@ -438,6 +457,8 @@ export class WorkersGatewayService {
       return inFlight.fingerprint === expected
         ? { status: "uncertain", commandId, reason: "pending" }
         : { status: "rejected", commandId, reason: "intent_conflict" };
-    return outcomeFor(await this.#lookup({ ownerAccountId, commandId }), commandId, expected);
+    const observed = await this.#lookup({ ownerAccountId, commandId });
+    await this.#assertCurrentOwner(session, AuthOrchestrationReadScope, ownerAccountId);
+    return outcomeFor(observed, commandId, expected);
   }
 }

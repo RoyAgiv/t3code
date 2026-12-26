@@ -1,4 +1,7 @@
-import type { OwnerWorkersLocalMarker } from "@t3tools/client-runtime/owner-workers-client";
+import type {
+  OwnerWorkersLocalMarker,
+  OwnerWorkersMarkerReservation,
+} from "@t3tools/client-runtime/owner-workers-client";
 
 const PREFIX = "t3code:owner-placement-draft:v1:";
 /** Browser-owned draft IDs are device-local; Web Locks serialize all tabs.
@@ -26,17 +29,23 @@ export const webOwnerWorkersMarker: OwnerWorkersLocalMarker = {
       !navigator.locks ||
       typeof localStorage === "undefined"
     )
-      return false;
+      return "unknown";
     try {
       const key = PREFIX + draftId;
-      return await navigator.locks.request(key, { mode: "exclusive" }, () => {
-        const previous = localStorage.getItem(key);
-        if (previous !== null && previous !== mode) return false;
-        if (previous === null) localStorage.setItem(key, mode);
-        return localStorage.getItem(key) === mode;
-      });
+      return await navigator.locks.request(
+        key,
+        { mode: "exclusive" },
+        (): OwnerWorkersMarkerReservation => {
+          const previous = localStorage.getItem(key);
+          if (previous !== null && previous !== mode)
+            return previous === "workers" || previous === "macbook" ? "conflict" : "unknown";
+          if (previous === null) localStorage.setItem(key, mode);
+          if (localStorage.getItem(key) !== mode) return "unknown";
+          return previous === null ? "created" : "existing";
+        },
+      );
     } catch {
-      return false;
+      return "unknown";
     }
   },
 };

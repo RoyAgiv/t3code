@@ -1,5 +1,6 @@
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
+  isCurrentOwnerWorkersReceipt,
   ownerWorkersLocalCanStart,
   submitOwnerWorkers,
 } from "@t3tools/client-runtime/owner-workers-client";
@@ -15,6 +16,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
+import type { OrchestrationV2WorkerReceipt } from "@t3tools/contracts/orchestrationV2";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
@@ -413,7 +415,18 @@ export async function startNewChat(input: {
   readonly tracksGitRepositories: boolean;
 }): Promise<
   | { readonly failure: string; readonly discardDraft?: boolean }
-  | { readonly failure: null; readonly queued: boolean; readonly acceptedThread?: ScopedThreadRef }
+  | {
+      readonly failure: null;
+      readonly queued: boolean;
+      readonly acceptedThread?: never;
+      readonly ownerWorkersReceipt?: never;
+    }
+  | {
+      readonly failure: null;
+      readonly queued: false;
+      readonly acceptedThread: ScopedThreadRef;
+      readonly ownerWorkersReceipt: OrchestrationV2WorkerReceipt;
+    }
 > {
   const { draft, text } = input;
   if (draft.environmentId === null || draft.projectId === null) {
@@ -474,7 +487,7 @@ export async function startNewChat(input: {
         },
         mobileOwnerWorkersMarker,
       );
-      if (result.status !== "accepted")
+      if (result.status !== "accepted" || !isCurrentOwnerWorkersReceipt(result.receipt))
         return {
           failure: mNow(
             msg(
@@ -489,6 +502,7 @@ export async function startNewChat(input: {
           environmentId: result.receipt.environmentId,
           threadId: result.receipt.threadId,
         },
+        ownerWorkersReceipt: result.receipt,
       };
     }
     if (
