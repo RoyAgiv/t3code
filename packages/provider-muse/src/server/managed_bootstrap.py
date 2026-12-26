@@ -97,8 +97,13 @@ def read_manifest(directory, expected):
         fail("authority identity mismatch")
     if type(manifest.get("Peak_Memory_Bytes")) is not int or manifest["Peak_Memory_Bytes"] < 3 * 1024**3:
         fail("invalid managed peak")
-    if manifest.get("Runtime_Mode") not in ("auto", "full-access", "approval-required"):
-        fail("unsupported runtime mode")
+    # Until the native authority provides an independently verified resolved
+    # policy adapter, this primitive supports ONLY the conservative auto mode.
+    # The fingerprint is an opaque exact reference bound into the private
+    # manifest/release, not proof by itself; the native authority must verify
+    # its provenance before giving a release. Never widen permissions here.
+    if manifest.get("Runtime_Mode") != "auto" or not isinstance(manifest.get("Provider_Policy_Digest"), str) or not HEX.fullmatch(manifest["Provider_Policy_Digest"]):
+        fail("unverified or unsupported managed provider policy")
     return directory, manifest
 
 
@@ -113,7 +118,7 @@ def open_muse(manifest):
     try:
         st = os.fstat(fd)
         if (not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111
-                or st.st_uid not in (0, os.getuid())
+                or st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022
                 or str(st.st_dev) != manifest["Muse_Device"]
                 or str(st.st_ino) != manifest["Muse_Inode"]):
             fail("Muse executable identity mismatch")
@@ -209,11 +214,16 @@ class PrivateReleaseGate:
 def launch_fixed_muse(directory, manifest, fd, bootstrap, release_ns):
     if CANCELLED or not exact_owner(manifest):
         fail("authority lost before spawn")
-    # Match the existing Muse managed session serve modes. No arbitrary args.
-    args = [manifest["Muse_Path"], "serve", "--trust-workspace"]
-    if manifest["Runtime_Mode"] == "full-access":
-        args.append("--disable-sandbox")
+    # This conservative, unprovisioned managed path does not make either a
+    # trust-workspace grant or sandbox relaxation. A future trusted policy
+    # adapter must resolve the existing native policy; this helper never
+    # manufactures it from a caller value.
+    args = [manifest["Muse_Path"], "serve"]
+    before_spawn = time.monotonic_ns()
+    if before_spawn <= release_ns:
+        fail("invalid pre-spawn clock bracket")
     child = subprocess.Popen(args, executable=f"/proc/self/fd/{fd}", pass_fds=(fd,))
+    after_spawn = time.monotonic_ns()
     try:
         witness = process_identity(child.pid)
         now = time.monotonic_ns()
@@ -222,7 +232,14 @@ def launch_fixed_muse(directory, manifest, fd, bootstrap, release_ns):
         write_witness(directory, "provider-start.json", {"Intent_Fingerprint": manifest["Intent_Fingerprint"],
             "Command_Id": manifest["Command_Id"], "Thread_Id": manifest["Thread_Id"],
             "Run_Id": manifest["Run_Id"], "Attempt_Id": manifest["Attempt_Id"],
-            "Release_Monotonic_NS": str(release_ns), "Observed_Monotonic_NS": str(now), **witness})
+            "Release_Monotonic_NS": str(release_ns),
+            "Spawn_Before_Monotonic_NS": str(before_spawn),
+            "Spawn_After_Monotonic_NS": str(after_spawn),
+            "Observed_Monotonic_NS": str(now),
+            "Monotonic_Clock_Source": "Python time.monotonic_ns (CLOCK_MONOTONIC)",
+            "PID_Start_Ticks_Source": "/proc/PID/stat field 22",
+            "PID_Clock_Ticks_Per_Second": os.sysconf("SC_CLK_TCK"),
+            "Provider_Policy_Digest": manifest["Provider_Policy_Digest"], **witness})
         return child.wait()
     finally:
         if child.poll() is None:

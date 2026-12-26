@@ -63,6 +63,7 @@ class BootstrapTests(unittest.TestCase):
             "Authority_PID": owner["PID"], "Authority_UID": owner["UID"],
             "Authority_Start_Ticks": owner["PID_Start_Ticks"], "Boot_Id": owner["Boot_Id"],
             "Peak_Memory_Bytes": 3 * 1024**3, "Runtime_Mode": "auto",
+            "Provider_Policy_Digest": "a" * 64,
             "Muse_Path": str(self.muse), "Muse_Device": str(st.st_dev), "Muse_Inode": str(st.st_ino)}
         self.save_manifest()
         self.child = None
@@ -122,7 +123,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(len(markers), 1)
         marker = markers[0]
         self.assertEqual(marker["marker"], "FAKE_MUSE")
-        self.assertEqual(marker["argv"], ["serve", "--trust-workspace"])
+        self.assertEqual(marker["argv"], ["serve"])
         evidence = json.loads((self.directory / "provider-start.json").read_text())
         self.assertEqual(evidence["PID"], marker["pid"])
         self.assertNotEqual(evidence["PID"], self.ready["PID"])
@@ -130,6 +131,14 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(evidence["Boot_Id"], self.ready["Boot_Id"])
         self.assertGreater(int(evidence["Observed_Monotonic_NS"]), int(evidence["Release_Monotonic_NS"]))
         self.assertTrue(evidence["PID_Start_Ticks"].isdigit())
+        self.assertGreater(int(evidence["Spawn_Before_Monotonic_NS"]), int(evidence["Release_Monotonic_NS"]))
+        self.assertGreaterEqual(int(evidence["Spawn_After_Monotonic_NS"]), int(evidence["Spawn_Before_Monotonic_NS"]))
+        self.assertGreaterEqual(int(evidence["Observed_Monotonic_NS"]), int(evidence["Spawn_After_Monotonic_NS"]))
+        self.assertEqual(evidence["PID_Clock_Ticks_Per_Second"], os.sysconf("SC_CLK_TCK"))
+        self.assertEqual(evidence["PID_Start_Ticks_Source"], "/proc/PID/stat field 22")
+        self.assertIn("CLOCK_MONOTONIC", evidence["Monotonic_Clock_Source"])
+        self.assertNotIn("Startup_Monotonic_USec", evidence)
+        self.assertEqual(evidence["Provider_Policy_Digest"], self.manifest["Provider_Policy_Digest"])
         self.assertRaises(OSError, self.release, ("GO:" + self.digest + "\n").encode())
 
     def test_cancel_before_release_never_spawns(self):
@@ -171,6 +180,27 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(code, 42)
         self.assertEqual(markers, [])
         self.assertFalse((self.directory / "bootstrap-ready.json").exists())
+
+    def test_full_access_manifest_denied_before_gate(self):
+        self.manifest["Runtime_Mode"] = "full-access"
+        self.save_manifest()
+        with self.assertRaises(bootstrap.Denied):
+            bootstrap.read_manifest(self.directory, self.digest)
+        self.assertFalse((self.directory / "release.sock").exists())
+
+    def test_unverified_policy_reference_denied_before_gate(self):
+        del self.manifest["Provider_Policy_Digest"]
+        self.save_manifest()
+        with self.assertRaises(bootstrap.Denied):
+            bootstrap.read_manifest(self.directory, self.digest)
+        self.assertFalse((self.directory / "release.sock").exists())
+
+    def test_group_writable_executable_denied_before_gate(self):
+        self.muse.chmod(0o720)
+        _, manifest = bootstrap.read_manifest(self.directory, self.digest)
+        with self.assertRaises(bootstrap.Denied):
+            bootstrap.open_muse(manifest)
+        self.assertFalse((self.directory / "release.sock").exists())
 
     def test_wrong_executable_inode_denies_before_gate(self):
         self.manifest["Muse_Inode"] = "1"
