@@ -38,11 +38,13 @@ import {
   newChatReadyAtom,
   resetNewChat,
   sendNewChat,
+  selectOwnerMacbook,
   startNewChat,
   updateNewChat,
 } from "../../state/newChat.ts";
 import { projectCloneAtom } from "../../state/projectClones.ts";
 import { projectEnvironment } from "../../state/projects.ts";
+import { preferencesAtom } from "../../state/preferences.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { useEnvironmentScope } from "../../state/server.ts";
 import { type ComposerSettings, composerSettingsAtom } from "../../state/threads.ts";
@@ -163,6 +165,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     };
   }, [navigation]);
   const context = useNewChatContext(draft);
+  const ownerPolicy = useAtomValue(preferencesAtom).ownerPlacementPolicy;
   const {
     target,
     environmentId,
@@ -346,14 +349,15 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
         }
         return result.failure;
       }
-      if (result.queued || environmentId === null) {
+      const acceptedThread = result.acceptedThread;
+      if (!acceptedThread && (result.queued || environmentId === null)) {
         navigation.goBack();
       } else {
         // The stack holds the replace while the draft's editor keeps the keyboard up.
         dismissKeyboard();
         navigation.replace("Thread", {
-          environmentId,
-          threadId: draft.threadId,
+          environmentId: acceptedThread?.environmentId ?? environmentId!,
+          threadId: acceptedThread?.threadId ?? draft.threadId,
           title: truncate(text.split("\n")[0]!, 60) || mNow(msg("New thread")),
           subtitle: isScratchDraft ? mNow(msg("No project")) : (project?.title ?? ""),
         });
@@ -411,7 +415,33 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
   // Unread refs count as a repository, like apps/mobile, so the controls do not flash disabled.
   const gitRepo = branchList === null ? !isScratchDraft : isGitRepo;
 
-  const environmentControl = (
+  const ownerControls = ownerPolicy ? (
+    <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      <InlineControl
+        icon={machineIcon}
+        label={
+          draft.ownerPlacement !== "macbook" ? m(msg("Workers (selected)")) : m(msg("Workers"))
+        }
+        onPress={() => updateNewChat({ ownerPlacement: "workers" })}
+      />
+      <InlineControl
+        icon={machineIcon}
+        label={
+          draft.ownerPlacement === "macbook"
+            ? m(msg("My MacBook (selected)"))
+            : m(msg("My MacBook"))
+        }
+        onPress={() => {
+          if (!selectOwnerMacbook())
+            alert(
+              m(msg("MacBook unavailable")),
+              m(msg("Choose a connected, eligible MacBook project.")),
+            );
+        }}
+      />
+    </View>
+  ) : null;
+  const environmentControl = ownerControls ?? (
     <Pressable
       onPress={chooseEnvironment}
       layout={{
@@ -443,13 +473,15 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
   const contextControls = (
     <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
       <InlineControl icon="folder" label={contextProjectLabel} onPress={chooseProject} chevron />
-      <InlineControl
-        icon={machineIcon}
-        label={environmentLabel}
-        onPress={chooseEnvironment}
-        chevron
-        suffix={offlineDot}
-      />
+      {ownerControls ?? (
+        <InlineControl
+          icon={machineIcon}
+          label={environmentLabel}
+          onPress={chooseEnvironment}
+          chevron
+          suffix={offlineDot}
+        />
+      )}
     </View>
   );
   const workspaceControls = (

@@ -3398,7 +3398,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
         [ORCHESTRATION_V2_WS_METHODS.workerReceipt]: (input) =>
           workersGateway
             ? Effect.tryPromise({
-                try: () => workersGateway.workerReceipt(currentSession, input.commandId),
+                try: () => workersGateway.workerReceipt(currentSession, input),
                 catch: () =>
                   new EnvironmentAuthorizationError({
                     message: "Workers receipt requires a verified owner identity.",

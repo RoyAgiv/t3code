@@ -271,6 +271,8 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     // unsent until the sole gateway dispatch can be adopted safely.
     if (ownerPlacementPolicy) {
       if (originalDraft.environmentSelection !== "manual") {
+        // Only the common composer send boundary owns authoritative dispatch.
+        // All standalone routing calls must remain fail-closed.
         toastManager.add({ type: "warning", ...automaticWorkersSendWarning(m) });
         return Promise.resolve(false);
       }
@@ -326,7 +328,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         originalDraft.worktreePath !== null ||
         originalDraft.branch !== null)
     )
-      return null;
+      return ownerPlacementPolicy ? Promise.resolve(true) : null;
     const composerDraft = useComposerDraftStore.getState().getComposerDraft(draftId);
     const readCurrentRouting = () => {
       const current = readRouting();

@@ -198,7 +198,11 @@ async function perform(request: IntentRequest, expiresAt: number | undefined): P
       });
       if (started.failure !== null) return { ok: false, message: started.failure };
       if (!started.queued)
-        openAppLink({ kind: "thread", environmentId: request.environmentId, threadId });
+        openAppLink({
+          kind: "thread",
+          environmentId: started.acceptedThread?.environmentId ?? request.environmentId,
+          threadId: started.acceptedThread?.threadId ?? threadId,
+        });
       return {
         ok: true,
         message: started.queued

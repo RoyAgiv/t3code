@@ -4780,9 +4780,10 @@ export const OrchestrationV2CreateWorkersInput = Schema.Struct({
 });
 export type OrchestrationV2CreateWorkersInput = typeof OrchestrationV2CreateWorkersInput.Type;
 
-export const OrchestrationV2WorkerReceiptInput = Schema.Struct({
-  commandId: TrimmedNonEmptyString,
-});
+/** Reconcile the original immutable create intent, not only its mutable draft key.
+ * This read never dispatches. A changed draft under an existing command is a conflict.
+ */
+export const OrchestrationV2WorkerReceiptInput = OrchestrationV2CreateWorkersInput;
 export type OrchestrationV2WorkerReceiptInput = typeof OrchestrationV2WorkerReceiptInput.Type;
 
 /** Immutable accepted mapping from the gateway's created receipt. */

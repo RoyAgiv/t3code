@@ -55,6 +55,7 @@
     "./load-balancing": "./src/load-balancing.ts",
     "./placement-policy": "./src/placement-policy.ts",
     "./workers-placement": "./src/workers-placement.ts",
+    "./owner-workers-client": "./src/owner-workers-client.ts",
     "./workers-gateway": "./src/workers-gateway.ts",
     "./project-favicon-cache": "./src/projectFaviconCache.ts",
     "./project-content-search": "./src/projectContentSearch.ts",

@@ -1,4 +1,6 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { ownerWorkersLocalCanStart } from "@t3tools/client-runtime/owner-workers-client";
+import { mobileOwnerWorkersMarker } from "./ownerWorkersMarker.ts";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
@@ -38,7 +40,8 @@ import { unsentAttachmentsAtom, uploadAttachmentsForSend } from "./composerAttac
 import { environmentShell } from "./environments.ts";
 import { alert } from "../ui/uikit.ts";
 import { appAtomRegistry } from "./registry.ts";
-import { environmentSession, sessionHasScope } from "./server.ts";
+import { environmentSession, serverEnvironment, sessionHasScope } from "./server.ts";
+import { preferencesAtom, readPreferences } from "./preferences.ts";
 import { workspaceConnections } from "./threadList.ts";
 import {
   environmentThreadShells,
@@ -58,6 +61,7 @@ import { clearWhenEnvironmentRemoved } from "../connection/environmentOwnedData.
 const OUTBOX_FILE = "thread-outbox.json";
 
 const QueuedNewChat = Schema.Struct({
+  ownerExplicitMacbook: Schema.optionalKey(Schema.Boolean),
   environmentId: EnvironmentId,
   pairingId: Schema.optional(Schema.String),
   threadId: ThreadId,
@@ -147,8 +151,15 @@ const sendableChatsAtom = Atom.make((get) => {
 /** The chats the outbox is sending now; the list shows them as launching threads. */
 export const launchingChatsAtom = Atom.make((get) => {
   const retrying = get(retryingAtom);
+  const policy = get(preferencesAtom).ownerPlacementPolicy;
   return get(sendableChatsAtom).filter(
-    (chat) => retrying[chat.messageId] !== true && get(environmentReadyAtom(chat.environmentId)),
+    (chat) =>
+      retrying[chat.messageId] !== true &&
+      get(environmentReadyAtom(chat.environmentId)) &&
+      (!policy ||
+        (chat.ownerExplicitMacbook === true &&
+          chat.environmentId === policy.macbookEnvironmentId &&
+          !policy.heldEnvironmentIds.includes(chat.environmentId))),
   );
 }).pipe(Atom.withLabel("nitro:thread-outbox:sending"));
 
@@ -343,6 +354,19 @@ function fail(chat: QueuedNewChat, message: string) {
  * One `startTurn` whose bootstrap creates the thread and, for a new worktree, prepares it first,
  * as apps/mobile's outbox delivers a new task. A thread the server already has was delivered.
  */
+async function ownerOutboxMayDispatch(chat: QueuedNewChat): Promise<boolean> {
+  const policy = readPreferences().ownerPlacementPolicy;
+  if (!policy) return (await mobileOwnerWorkersMarker.read(chat.threadId)) !== "workers";
+  const config = appAtomRegistry.get(serverEnvironment.configValueAtom(chat.environmentId));
+  return (
+    chat.ownerExplicitMacbook === true &&
+    chat.environmentId === policy.macbookEnvironmentId &&
+    !policy.heldEnvironmentIds.includes(chat.environmentId) &&
+    config?.environment.platform.os === "darwin" &&
+    (await ownerWorkersLocalCanStart(chat.threadId, mobileOwnerWorkersMarker))
+  );
+}
+
 async function deliver(chat: QueuedNewChat) {
   const signal = removalSignal(chat.environmentId);
   inFlight.add(chat.messageId);
@@ -354,6 +378,13 @@ async function deliver(chat: QueuedNewChat) {
       await finish(chat);
       return;
     }
+    if (!(await ownerOutboxMayDispatch(chat))) {
+      await fail(
+        chat,
+        mNow(msg("MacBook unavailable. Resolve the Workers command before retrying.")),
+      );
+      return;
+    }
     const uploaded = await uploadAttachmentsForSend(chat.environmentId, chat.attachments, signal);
     if (signal.aborted) return;
     if (uploaded._tag === "Failed") {
@@ -363,6 +394,13 @@ async function deliver(chat: QueuedNewChat) {
     }
     const workspace = await pullRequestWorkspace(chat, signal);
     if (workspace === null || signal.aborted) return;
+    if (!(await ownerOutboxMayDispatch(chat))) {
+      await fail(
+        chat,
+        mNow(msg("MacBook unavailable. Resolve the Workers command before retrying.")),
+      );
+      return;
+    }
     const isWorktree = workspace.workspaceMode === "worktree";
     const result = await runAtomCommand(
       appAtomRegistry,

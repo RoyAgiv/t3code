@@ -1044,7 +1044,7 @@ it.each([
       />,
     );
     await screen.getByRole("button", { name: "Send" }).click();
-    await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(allowed ? null : false));
+    await vi.waitFor(() => expect(prepared).toHaveBeenCalledWith(allowed));
     expect(resources.refreshSelection).not.toHaveBeenCalled();
     expect(store.getDraftSession(draftId)).toMatchObject({
       environmentId: destination,

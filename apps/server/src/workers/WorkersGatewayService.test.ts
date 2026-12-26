@@ -1,5 +1,8 @@
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { OrchestrationV2CreateWorkersInput } from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestrationV2CreateWorkersInput,
+  OrchestrationV2WorkerReceiptInput,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -41,16 +44,25 @@ const bound = {
   Native_Project_Id: "project-a",
 };
 
+const issuedBindingFor = (intent: WorkersAuthorityIntent) => ({
+  ...intent,
+  issuedCommandId: "macs-connect-issued-v1:fixture-issued-command",
+  issuedRequestId: "fixture-issued-request",
+  issuerEpoch: "fixture-epoch",
+  custodyOriginId: "a".repeat(64),
+  inputSha256: "b".repeat(64),
+});
 const accepted = (intent: WorkersAuthorityIntent) => ({
   ...intent,
   state: "accepted" as const,
   historyVerified: true as const,
+  issuedBinding: issuedBindingFor(intent),
   boundCandidate: bound,
   receipt: {
     Action: "create",
     Status: "created",
     Mutation_Performed: true,
-    Command_Id: intent.commandId,
+    Command_Id: issuedBindingFor(intent).issuedCommandId,
     Host: bound.Host,
     Environment_Id: bound.Environment_Id,
     Project_Id: bound.Native_Project_Id,
@@ -91,7 +103,19 @@ function harness(
       placement: "worker" as const,
     },
   ]);
-  const deps = { verifier, transport: { create, receipt }, mappings: { candidatesFor } };
+  // Independent synthetic verifier models (but does not implement) the real
+  // owner-issued durable mapping; it never trusts the raw claim as its answer.
+  const issuedBindingVerifier = {
+    verify: vi.fn(async (intent: WorkersAuthorityIntent, _raw: unknown) =>
+      issuedBindingFor(intent),
+    ),
+  };
+  const deps = {
+    verifier,
+    issuedBindingVerifier,
+    transport: { create, receipt },
+    mappings: { candidatesFor },
+  };
   const service = new WorkersGatewayService(deps);
   return { service, deps, create, receipt, candidatesFor, history, keyOf };
 }
@@ -158,7 +182,7 @@ describe("workers gateway service", () => {
       );
     }
     await expect(
-      service.workerReceipt(session({ scopes: ["orchestration:operate"] }), input.commandId),
+      service.workerReceipt(session({ scopes: ["orchestration:operate"] }), input),
     ).rejects.toBeInstanceOf(WorkersUnauthorizedError);
     expect(create).not.toHaveBeenCalled();
     expect(receipt).not.toHaveBeenCalled();
@@ -168,16 +192,78 @@ describe("workers gateway service", () => {
     const { service, receipt, create } = harness();
     await service.createWorkers(session(), input);
     await expect(
-      service.workerReceipt(session({ proofKeyThumbprint: "owner-b-proof" }), input.commandId),
+      service.workerReceipt(session({ proofKeyThumbprint: "owner-b-proof" }), input),
     ).resolves.toMatchObject({ status: "unavailable", reason: "not_started" });
     const ownerAWitness = accepted(create.mock.calls[0]![1]);
     receipt.mockResolvedValue(ownerAWitness);
     await expect(
-      service.workerReceipt(session({ proofKeyThumbprint: "owner-b-proof" }), input.commandId),
+      service.workerReceipt(session({ proofKeyThumbprint: "owner-b-proof" }), input),
     ).resolves.toMatchObject({ status: "uncertain", reason: "receipt_unknown" });
-    await expect(service.workerReceipt(session(), input.commandId)).resolves.toEqual(
-      expectedAccepted,
+    await expect(service.workerReceipt(session(), input)).resolves.toEqual(expectedAccepted);
+  });
+
+  it("requires complete immutable intent on receipt requests", () => {
+    const decode = Schema.decodeUnknownSync(OrchestrationV2WorkerReceiptInput);
+    expect(() => decode({ commandId: input.commandId })).toThrow();
+    expect(decode(input)).toEqual(decodeWorkers(input));
+  });
+
+  it("reconciles only the original intent after a lost reply or process restart", async () => {
+    const { service, create, receipt, deps, candidatesFor } = harness(
+      async (_wire, intent, persist) => {
+        persist(accepted(intent));
+        throw new Error("lost response after dispatch");
+      },
     );
+    await expect(service.createWorkers(session(), input)).resolves.toMatchObject({
+      status: "uncertain",
+    });
+    const restarted = new WorkersGatewayService(deps);
+    await expect(restarted.workerReceipt(session(), input)).resolves.toEqual(expectedAccepted);
+    for (const changed of [
+      { ...input, message: "edited draft" },
+      { ...input, logicalProjectId: "another-project" },
+      { ...input, repoIdentity: "another-repo" },
+      { ...input, title: "another title" },
+      decodeWorkers({ ...input, modelSelection: { instanceId: "muse", model: "ember" } }),
+    ]) {
+      await expect(restarted.workerReceipt(session(), changed)).resolves.toMatchObject({
+        status: "rejected",
+        reason: "intent_conflict",
+      });
+    }
+    await expect(restarted.workerReceipt(session(), input)).resolves.toEqual(expectedAccepted);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(candidatesFor).toHaveBeenCalledTimes(1);
+    expect(receipt).toHaveBeenCalledTimes(8);
+  });
+
+  it("refuses changed receipt intent while the original command is in flight", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { service, create, receipt } = harness(async (_wire, intent, persist) => {
+      entered.resolve();
+      await release.promise;
+      const witness = accepted(intent);
+      persist(witness);
+      return witness;
+    });
+    const active = service.createWorkers(session(), input);
+    await entered.promise;
+    await expect(service.workerReceipt(session(), input)).resolves.toMatchObject({
+      status: "uncertain",
+      reason: "pending",
+    });
+    await expect(
+      service.workerReceipt(session(), { ...input, message: "edited" }),
+    ).resolves.toMatchObject({
+      status: "rejected",
+      reason: "intent_conflict",
+    });
+    release.resolve();
+    await expect(active).resolves.toEqual(expectedAccepted);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(receipt).toHaveBeenCalledTimes(1);
   });
 
   it("looks up an uncertain command receipt before any retry", async () => {
@@ -306,6 +392,55 @@ describe("workers gateway service", () => {
     expect(await other).toMatchObject({ status: "rejected", reason: "intent_conflict" });
     release.resolve();
     expect(await first).toEqual(expectedAccepted);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the app command distinct from the unchanged issued gateway receipt", async () => {
+    const { service, create, receipt, deps } = harness();
+    expect(await service.createWorkers(session(), input)).toEqual(expectedAccepted);
+    const witness = accepted(create.mock.calls[0]![1]);
+    expect(witness.receipt.Command_Id).not.toBe(input.commandId);
+    receipt.mockResolvedValue(witness);
+    expect(await new WorkersGatewayService(deps).workerReceipt(session(), input)).toEqual(
+      expectedAccepted,
+    );
+    expect(witness.receipt.Command_Id).toBe(witness.issuedBinding.issuedCommandId);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects missing or substituted issuance claims and unverified request/receipt custody", async () => {
+    const { service, create, receipt, deps } = harness();
+    await service.createWorkers(session(), input);
+    const witness = accepted(create.mock.calls[0]![1]);
+    for (const altered of [
+      { ...witness, issuedBinding: undefined },
+      { ...witness, issuedBinding: { ...witness.issuedBinding, issuedRequestId: "other-request" } },
+      {
+        ...witness,
+        issuedBinding: {
+          ...witness.issuedBinding,
+          issuedCommandId: "macs-connect-issued-v1:other",
+        },
+      },
+      { ...witness, issuedBinding: { ...witness.issuedBinding, issuerEpoch: "stale" } },
+      { ...witness, receipt: { ...witness.receipt, Command_Id: input.commandId } },
+      { ...witness, receipt: { ...witness.receipt, Request_Id: "other-request" } },
+    ]) {
+      receipt.mockResolvedValue(altered);
+      await expect(service.workerReceipt(session(), input)).resolves.toMatchObject({
+        status: "uncertain",
+        reason: "receipt_unknown",
+      });
+    }
+    receipt.mockResolvedValue(witness);
+    const unverified = new WorkersGatewayService({
+      ...deps,
+      issuedBindingVerifier: { verify: async () => null },
+    });
+    await expect(unverified.workerReceipt(session(), input)).resolves.toMatchObject({
+      status: "uncertain",
+      reason: "receipt_unknown",
+    });
     expect(create).toHaveBeenCalledTimes(1);
   });
 

@@ -34,6 +34,10 @@ export interface WorkersGatewayWireCandidate {
   readonly Native_Project_Id: string;
 }
 
+/** Application-side create intent; transport allocates and substitutes the
+ * issued gateway Command_Id and Request_Id inside the authenticated bridge.
+ * Never submit this application envelope directly to gateway_t3_conversations.
+ */
 export interface WorkersGatewayWireInput {
   readonly Action: "create";
   readonly Workers: {
@@ -56,6 +60,24 @@ export interface WorkersAuthorityIntent extends WorkersAuthorityKey {
   readonly intentFingerprint: string;
 }
 
+/** Exact owner-scoped, attested durable app↔issued command binding. */
+export interface WorkersIssuedBinding extends WorkersAuthorityIntent {
+  readonly issuedCommandId: string;
+  readonly issuedRequestId: string;
+  readonly issuerEpoch: string;
+  readonly custodyOriginId: string;
+  readonly inputSha256: string;
+}
+
+/** Provisioned verifier must independently verify issuer attestation, immutable
+ * owner/global allocation and request-to-original-receipt custody. For pending
+ * it verifies that request's exact allocation; for accepted it proves that the
+ * unmodified native receipt belongs to the issued request. No default verifier.
+ */
+export interface WorkersIssuedBindingVerifier {
+  verify(key: WorkersAuthorityIntent, witness: unknown): Promise<WorkersIssuedBinding | null>;
+}
+
 /**
  * Only a provisioned service-authenticated transport may issue these witnesses.
  * Verified absence means complete canonical history and positive no-dispatch
@@ -64,10 +86,15 @@ export interface WorkersAuthorityIntent extends WorkersAuthorityKey {
  */
 export type WorkersAuthorityWitness =
   | (WorkersAuthorityKey & { readonly state: "verified_absent"; readonly historyVerified: true })
-  | (WorkersAuthorityIntent & { readonly state: "pending"; readonly historyVerified: true })
+  | (WorkersAuthorityIntent & {
+      readonly state: "pending";
+      readonly historyVerified: true;
+      readonly issuedBinding: WorkersIssuedBinding;
+    })
   | (WorkersAuthorityIntent & {
       readonly state: "accepted";
       readonly historyVerified: true;
+      readonly issuedBinding: WorkersIssuedBinding;
       readonly boundCandidate: WorkersGatewayWireCandidate;
       readonly receipt: unknown;
     });
@@ -97,6 +124,7 @@ export interface WorkersEnrolledMappingSupplier {
 
 export interface WorkersGatewayDeps {
   readonly verifier: WorkersIdentityVerifier;
+  readonly issuedBindingVerifier: WorkersIssuedBindingVerifier;
   readonly transport: WorkersGatewayTransport;
   readonly mappings: WorkersEnrolledMappingSupplier;
 }
@@ -166,7 +194,7 @@ function readCandidate(raw: unknown): WorkersGatewayWireCandidate | null {
 
 function validateReceipt(
   raw: unknown,
-  commandId: string,
+  binding: WorkersIssuedBinding,
   bound: WorkersGatewayWireCandidate,
 ): OrchestrationV2WorkerReceipt | null {
   if (!isRecord(raw)) return null;
@@ -174,7 +202,8 @@ function validateReceipt(
     raw.Action !== "create" ||
     raw.Status !== "created" ||
     raw.Mutation_Performed !== true ||
-    raw.Command_Id !== commandId ||
+    raw.Command_Id !== binding.issuedCommandId ||
+    (raw.Request_Id !== undefined && raw.Request_Id !== binding.issuedRequestId) ||
     raw.Host !== bound.Host ||
     raw.Environment_Id !== bound.Environment_Id ||
     raw.Project_Id !== bound.Native_Project_Id ||
@@ -186,15 +215,16 @@ function validateReceipt(
     environmentId: bound.Environment_Id as EnvironmentId,
     projectId: bound.Native_Project_Id as ProjectId,
     threadId: raw.Thread_Id as ThreadId,
-    commandId,
+    commandId: binding.commandId,
   };
 }
 
-function observe(
+async function observe(
   raw: unknown,
   key: WorkersAuthorityKey,
+  verifier: WorkersIssuedBindingVerifier,
   submitted?: ReadonlyArray<WorkersGatewayWireCandidate>,
-): AuthorityObservation {
+): Promise<AuthorityObservation> {
   if (
     !isRecord(raw) ||
     raw.ownerAccountId !== key.ownerAccountId ||
@@ -202,14 +232,53 @@ function observe(
     raw.historyVerified !== true
   )
     return { state: "unknown" };
-  if (raw.state === "verified_absent") return { state: "absent" };
-  if (!isFingerprint(raw.intentFingerprint)) return { state: "unknown" };
+  if (raw.state === "verified_absent")
+    return raw.issuedBinding === undefined ? { state: "absent" } : { state: "unknown" };
+  if (
+    !isFingerprint(raw.intentFingerprint) ||
+    (raw.state !== "pending" && raw.state !== "accepted")
+  )
+    return { state: "unknown" };
+  const claim = raw.issuedBinding;
+  if (!isRecord(claim)) return { state: "unknown" };
+  const intent = { ...key, intentFingerprint: raw.intentFingerprint };
+  let binding: WorkersIssuedBinding | null;
+  try {
+    binding = await verifier.verify(intent, raw);
+  } catch {
+    return { state: "unknown" };
+  }
+  if (
+    !binding ||
+    binding.ownerAccountId !== key.ownerAccountId ||
+    binding.commandId !== key.commandId ||
+    binding.intentFingerprint !== raw.intentFingerprint ||
+    !/^macs-connect-issued-v1:[A-Za-z0-9:_.%-]{1,220}$/.test(binding.issuedCommandId) ||
+    !/^[A-Za-z0-9][A-Za-z0-9:_.@%-]{0,199}$/.test(binding.issuedRequestId) ||
+    binding.issuedRequestId === binding.issuedCommandId ||
+    !/^[A-Za-z0-9][A-Za-z0-9:_.@%-]{0,199}$/.test(binding.issuerEpoch) ||
+    !isFingerprint(binding.custodyOriginId) ||
+    !isFingerprint(binding.inputSha256) ||
+    Object.keys(claim).length !== 8 ||
+    (
+      [
+        "ownerAccountId",
+        "commandId",
+        "intentFingerprint",
+        "issuedCommandId",
+        "issuedRequestId",
+        "issuerEpoch",
+        "custodyOriginId",
+        "inputSha256",
+      ] as const
+    ).some((field) => claim[field] !== binding[field])
+  )
+    return { state: "unknown" };
   if (raw.state === "pending") return { state: "pending", fingerprint: raw.intentFingerprint };
-  if (raw.state !== "accepted") return { state: "unknown" };
   const bound = readCandidate(raw.boundCandidate);
   if (!bound || (submitted && !submitted.some((candidate) => candidateMatches(candidate, bound))))
     return { state: "unknown" };
-  const receipt = validateReceipt(raw.receipt, key.commandId, bound);
+  const receipt = validateReceipt(raw.receipt, binding, bound);
   return receipt
     ? { state: "accepted", fingerprint: raw.intentFingerprint, receipt }
     : { state: "unknown" };
@@ -257,12 +326,13 @@ export class WorkersGatewayService {
 
   async #lookup(key: WorkersAuthorityKey): Promise<AuthorityObservation> {
     try {
-      return observe(
+      return await observe(
         await this.#deps.transport.receipt({
           ownerAccountId: key.ownerAccountId,
           commandId: key.commandId,
         }),
         key,
+        this.#deps.issuedBindingVerifier,
       );
     } catch {
       return { state: "unknown" };
@@ -323,7 +393,11 @@ export class WorkersGatewayService {
     } catch {
       return { status: "uncertain", commandId: key.commandId, reason: "receipt_unknown" };
     }
-    return outcomeFor(observe(raw, key, candidates), key.commandId, key.intentFingerprint);
+    return outcomeFor(
+      await observe(raw, key, this.#deps.issuedBindingVerifier, candidates),
+      key.commandId,
+      key.intentFingerprint,
+    );
   }
 
   async createWorkers(
@@ -352,11 +426,18 @@ export class WorkersGatewayService {
 
   async workerReceipt(
     session: AuthenticatedSession,
-    commandId: string,
+    input: OrchestrationV2CreateWorkersInput,
   ): Promise<OrchestrationV2WorkersOutcome> {
     const ownerAccountId = await this.#ownerFor(session, AuthOrchestrationReadScope);
-    if (this.#inflight.has(JSON.stringify([ownerAccountId, commandId])))
-      return { status: "uncertain", commandId, reason: "pending" };
-    return outcomeFor(await this.#lookup({ ownerAccountId, commandId }), commandId);
+    const commandId = input.commandId;
+    if (input.attachments && input.attachments.length > 0)
+      return { status: "rejected", commandId, reason: "attachments_unsupported" };
+    const expected = fingerprint(input);
+    const inFlight = this.#inflight.get(JSON.stringify([ownerAccountId, commandId]));
+    if (inFlight)
+      return inFlight.fingerprint === expected
+        ? { status: "uncertain", commandId, reason: "pending" }
+        : { status: "rejected", commandId, reason: "intent_conflict" };
+    return outcomeFor(await this.#lookup({ ownerAccountId, commandId }), commandId, expected);
   }
 }

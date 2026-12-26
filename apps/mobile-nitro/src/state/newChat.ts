@@ -1,4 +1,10 @@
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
+  ownerWorkersLocalCanStart,
+  submitOwnerWorkers,
+} from "@t3tools/client-runtime/owner-workers-client";
+import { mobileOwnerWorkersMarker } from "./ownerWorkersMarker.ts";
+import { isRepositoryRootProject } from "@t3tools/client-runtime/state/project-grouping";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import {
@@ -43,9 +49,14 @@ import { readNewChatSeed } from "./newThreadProject.ts";
 import { readPreferences, savePreferences } from "./preferences.ts";
 import { appAtomRegistry } from "./registry.ts";
 import { serverEnvironment } from "./server.ts";
-import { takeReviewComments, waitForReviewCommentsLoaded } from "./reviewComments.ts";
+import {
+  readPendingReviewComments,
+  takeReviewComments,
+  waitForReviewCommentsLoaded,
+} from "./reviewComments.ts";
 import {
   enqueueNewChat,
+  readEnvironmentReady,
   pendingTasksAtom as queuedTasksAtom,
   startThreadOutbox,
   threadPendingMessageAtom,
@@ -58,6 +69,8 @@ import { composerSettingsAtom, environmentProjects, environmentThreadShells } fr
  * with, so the composer's model picker edits them as it does for a thread.
  */
 export type NewChatDraft = {
+  /** Absent on old drafts: Workers when an owner policy is configured. */
+  readonly ownerPlacement?: "workers" | "macbook";
   readonly threadId: ThreadId;
   readonly environmentId: EnvironmentId | null;
   readonly projectId: ProjectId | null;
@@ -86,7 +99,65 @@ const freshDraft = (previous?: NewChatDraft): NewChatDraft => ({
 /** Points the draft at another project; its branch and repository picks belonged to the old one. */
 export function selectNewChatProject(environmentId: EnvironmentId, projectId: ProjectId): void {
   if (appAtomRegistry.get(newChatDraftAtom) === null) beginNewChat();
-  updateNewChat({ environmentId, projectId, baseBranch: null, repositories: null });
+  updateNewChat({
+    environmentId,
+    projectId,
+    ...(readPreferences().ownerPlacementPolicy ? { ownerPlacement: "workers" as const } : {}),
+    baseBranch: null,
+    repositories: null,
+  });
+}
+
+/** Explicit opt-in only; never select a similar-looking repository or a worker. */
+export function selectOwnerMacbook(): boolean {
+  const policy = readPreferences().ownerPlacementPolicy;
+  const current = appAtomRegistry.get(newChatDraftAtom);
+  if (
+    !policy ||
+    !current ||
+    current.environmentId === null ||
+    current.projectId === null ||
+    policy.heldEnvironmentIds.includes(policy.macbookEnvironmentId)
+  )
+    return false;
+  const currentProject = appAtomRegistry.get(
+    environmentProjects.projectAtom({
+      environmentId: current.environmentId,
+      projectId: current.projectId,
+    }),
+  );
+  const config = appAtomRegistry.get(
+    serverEnvironment.configValueAtom(policy.macbookEnvironmentId),
+  );
+  if (
+    !currentProject ||
+    config?.environment.platform.os !== "darwin" ||
+    !readEnvironmentReady(policy.macbookEnvironmentId)
+  )
+    return false;
+  const repo = currentProject.repositoryIdentity?.canonicalKey;
+  const matches =
+    currentProject.environmentId === policy.macbookEnvironmentId
+      ? [currentProject]
+      : appAtomRegistry
+          .get(environmentProjects.projectsAtom)
+          .filter(
+            (candidate) =>
+              candidate.environmentId === policy.macbookEnvironmentId &&
+              repo &&
+              candidate.repositoryIdentity?.canonicalKey === repo &&
+              isRepositoryRootProject(candidate) &&
+              isRepositoryRootProject(currentProject),
+          );
+  if (matches.length !== 1) return false;
+  updateNewChat({
+    environmentId: matches[0]!.environmentId,
+    projectId: matches[0]!.id,
+    ownerPlacement: "macbook",
+    baseBranch: null,
+    repositories: null,
+  });
+  return true;
 }
 
 /** Clears a removed project from the draft, unless the draft has since moved to another one. */
@@ -342,7 +413,7 @@ export async function startNewChat(input: {
   readonly tracksGitRepositories: boolean;
 }): Promise<
   | { readonly failure: string; readonly discardDraft?: boolean }
-  | { readonly failure: null; readonly queued: boolean }
+  | { readonly failure: null; readonly queued: boolean; readonly acceptedThread?: ScopedThreadRef }
 > {
   const { draft, text } = input;
   if (draft.environmentId === null || draft.projectId === null) {
@@ -375,6 +446,60 @@ export async function startNewChat(input: {
   const startFromOrigin =
     input.isGitRepo !== false &&
     (draft.startFromOrigin ?? projectSettingsOf(config, project).newWorktreesStartFromOrigin);
+  const ownerPolicy = readPreferences().ownerPlacementPolicy;
+  if (!ownerPolicy && (await mobileOwnerWorkersMarker.read(draft.threadId)) === "workers")
+    return { failure: mNow(msg("Resolve the original Workers draft before changing placement.")) };
+  if (ownerPolicy) {
+    if (draft.ownerPlacement !== "macbook") {
+      const result = await submitOwnerWorkers(
+        {
+          draftId: draft.threadId,
+          environmentId,
+          projectId: draft.projectId,
+          title: newChatTitle(text, input.attachments).slice(0, 200),
+          message: text.trim(),
+          modelSelection,
+          workerEnvironmentIds: ownerPolicy.workerEnvironmentIds,
+          heldEnvironmentIds: ownerPolicy.heldEnvironmentIds,
+          macbookEnvironmentId: ownerPolicy.macbookEnvironmentId,
+          unsupportedContext:
+            input.attachments.length > 0 ||
+            Boolean(input.mentions?.records.length) ||
+            readPendingReviewComments({ environmentId, threadId: draft.threadId }).length > 0 ||
+            isScratchProject(project, config?.scratchWorkspaceRoot) ||
+            workspaceMode !== "local" ||
+            draft.baseBranch !== null ||
+            Boolean(draft.pullRequestReference) ||
+            draft.repositories !== null,
+        },
+        mobileOwnerWorkersMarker,
+      );
+      if (result.status !== "accepted")
+        return {
+          failure: mNow(
+            msg(
+              "Automatic workers unavailable. Your draft is unchanged; retry it to check its status.",
+            ),
+          ),
+        };
+      return {
+        failure: null,
+        queued: false,
+        acceptedThread: {
+          environmentId: result.receipt.environmentId,
+          threadId: result.receipt.threadId,
+        },
+      };
+    }
+    if (
+      environmentId !== ownerPolicy.macbookEnvironmentId ||
+      ownerPolicy.heldEnvironmentIds.includes(environmentId) ||
+      config?.environment.platform.os !== "darwin" ||
+      !readEnvironmentReady(environmentId) ||
+      !(await ownerWorkersLocalCanStart(draft.threadId, mobileOwnerWorkersMarker))
+    )
+      return { failure: mNow(msg("MacBook unavailable. Resolve any Workers command first.")) };
+  }
   // Context chips added to the draft, such as the pull request it starts from.
   const chips = takeReviewComments(
     { environmentId, threadId: draft.threadId },
@@ -385,6 +510,7 @@ export async function startNewChat(input: {
   const records = [...(input.mentions?.records ?? []), ...(chips.context?.records ?? [])];
   const title = newChatTitle(text, input.attachments);
   const outcome = await enqueueNewChat({
+    ...(ownerPolicy && draft.ownerPlacement === "macbook" ? { ownerExplicitMacbook: true } : {}),
     environmentId,
     threadId: draft.threadId,
     messageId: MessageId.make(randomUUID()),
