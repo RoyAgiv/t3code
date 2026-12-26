@@ -2457,6 +2457,18 @@ const WsOrchestrationV2GetWorktreeThreadIdsRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2CreateWorkersRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.createWorkers, {
+  payload: OrchestrationV2RpcSchemas.createWorkers.input,
+  success: OrchestrationV2RpcSchemas.createWorkers.output,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsOrchestrationV2WorkerReceiptRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.workerReceipt, {
+  payload: OrchestrationV2RpcSchemas.workerReceipt.input,
+  success: OrchestrationV2RpcSchemas.workerReceipt.output,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsOrchestrationV2GetOlderSettledThreadsRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
   {
@@ -3072,6 +3084,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetThreadTitlesRpc,
   WsOrchestrationV2GetThreadLinkMetadataRpc,
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
+  WsOrchestrationV2CreateWorkersRpc,
+  WsOrchestrationV2WorkerReceiptRpc,
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
   WsOrchestrationV2LaunchThreadRpc,

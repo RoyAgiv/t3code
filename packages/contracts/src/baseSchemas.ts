@@ -320,6 +320,9 @@ export const ProjectId = makeEntityId("ProjectId");
 export type ProjectId = typeof ProjectId.Type;
 export const EnvironmentId = makeEntityId("EnvironmentId");
 export type EnvironmentId = typeof EnvironmentId.Type;
+/** Reserved for a future authenticated Macs Connect issuer; no positive issuer exists yet. */
+export const isReservedMacsConnectCommandId = (value: string | undefined): boolean =>
+  value?.trim().startsWith("macs-connect-issued-") === true;
 export const CommandId = makeEntityId("CommandId");
 export type CommandId = typeof CommandId.Type;
 export const EventId = makeEntityId("EventId");
