@@ -7,6 +7,8 @@ import { createHash } from "node:crypto";
 import { constants as F } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
+import * as os from "node:os";
+import { agentScopeCommand as trustedAgentScopeCommand } from "@t3tools/shared/AgentScope";
 import * as path from "node:path";
 import type { spawnMspConnection } from "@muse-code/sdk";
 
@@ -76,21 +78,30 @@ function validatePlan(p: ManagedMuseBootstrapPlan) {
       || !path.isAbsolute(p.privateDirectory) || !path.isAbsolute(p.pythonExecutable)
       || !/^python3(?:\.\d+)?$/u.test(path.basename(p.pythonExecutable))
       || !path.isAbsolute(p.bootstrapScript) || path.basename(p.bootstrapScript) !== "managed_bootstrap.py"
-      || !path.isAbsolute(p.scope.systemdRun) || path.basename(p.scope.systemdRun) !== "systemd-run"
+      || p.scope.systemdRun !== "/usr/bin/systemd-run"
       || !/^[A-Za-z0-9_.-]+\.slice$/u.test(p.scope.slice) || !path.isAbsolute(p.scope.runtimeDir)
-      || typeof p.authority?.bindAndDispatch !== "function") deny("unverified bootstrap plan");
+      || typeof p.agentScopeCommand !== "function" || typeof p.authority?.bindAndDispatch !== "function") deny("unverified bootstrap plan");
 }
 /** Reuse the existing AgentScope command constructor, but no random scope,
  * delegation, shared session, or unscoped fallback on this managed path. */
 export function managedBootstrapCommand(p: ManagedMuseBootstrapPlan) {
   validatePlan(p);
-  return p.agentScopeCommand({
+  const input = {
     command: p.pythonExecutable,
     args: [p.bootstrapScript, p.privateDirectory, p.manifestDigest],
     scope: { ...p.scope, unit: managedScopeName(p.identity),
       options: ["--property=Delegate=no", "--property=MemoryMax=" + p.identity.Peak_Memory_Bytes,
         "--property=TimeoutStopSec=10s"] },
-  });
+  };
+  // Compare the complete returned command/argv against the existing concrete
+  // AgentScope implementation, not a subset of flags or caller assertion.
+  // Never dispatch a mutable arbitrary builder result or an unscoped fallback.
+  const expected = trustedAgentScopeCommand(input);
+  const result = p.agentScopeCommand(input);
+  if (!result || result.command !== expected.command || !Array.isArray(result.args)
+      || result.args.length !== expected.args.length
+      || !expected.args.every((value, index) => value === result.args[index])) deny("managed bootstrap builder output mismatch");
+  return { command: expected.command, args: [...expected.args] };
 }
 
 async function privateDirectory(directory: string) {
@@ -252,5 +263,6 @@ export async function runManagedBootstrapHandshake(
 /** The real managed launch path always checks the exact dedicated scope.
  * No source-only fixture can provision this or supply a generic launch. */
 export function launchManagedMuseHost(plan: ManagedMuseBootstrapPlan, options: StartupOptions) {
+  if (process.platform !== "linux" || os.hostname() !== plan.identity.Host) deny("managed local host mismatch");
   return runManagedBootstrapHandshake(plan, options, managedBootstrapCommand(plan), strictScope);
 }

@@ -37,7 +37,7 @@ async function fixture(t, behavior="success", cancel) {
   await fs.writeFile(muse,FAKE,{mode:0o700});
   const st=await fs.stat(muse,{bigint:true});
   const proc=await fs.readFile("/proc/self/stat","utf8");
-  const identity={Host:"fixture-linux",Command_Id:"fixture-command",Intent_Digest:sha("fixture-intent"),
+  const identity={Host:os.hostname(),Command_Id:"fixture-command",Intent_Digest:sha("fixture-intent"),
     Intent_Fingerprint:"f".repeat(64),Environment_Id:"fixture-env",Native_Project_Id:"fixture-project",
     Thread_Id:"fixture-thread",Run_Id:"fixture-run",Attempt_Id:"fixture-attempt",
     Peak_Memory_Bytes:3*1024**3,Peak_Storage_Bytes:12*1024**3};
@@ -118,4 +118,28 @@ test("strict production path builds deterministic nondelegated bounded command a
   };
   await assert.rejects(createMuseSdkHost({binaryPath:"/fixture-only-not-provider", environment:f.options.environment, startupTimeoutMs:4000, managedBootstrap:f.plan},spawnFixture),/dedicated managed scope/);
   assert.equal(seen,1);assert.equal(f.bindCalls,0);assert.equal(await exists(f.marker),false);
+});
+
+test("wrong builder output cannot invoke SDK spawn",async(t)=>{
+  const f=await fixture(t);
+  let count=0;
+  const spy=()=>{count++;throw new Error("SDK spawn reached");};
+  const wrong={...f.plan,agentScopeCommand:()=>({command:"/bin/sh",args:["-c","exit 0"]})};
+  await assert.rejects(async()=>createMuseSdkHost({binaryPath:"/unused",managedBootstrap:wrong},spy),/builder output mismatch/);
+  assert.equal(count,0);
+  const extra={...f.plan,agentScopeCommand:(input)=>{
+    const result=shared.agentScopeCommand(input);return {...result,args:[...result.args,"extra"]};
+  }};
+  await assert.rejects(async()=>createMuseSdkHost({binaryPath:"/unused",managedBootstrap:extra},spy),/builder output mismatch/);
+  assert.equal(count,0);
+  assert.equal(await exists(f.marker),false);
+});
+test("wrong native host cannot invoke SDK spawn",async(t)=>{
+  const f=await fixture(t);
+  let count=0;
+  const spy=()=>{count++;throw new Error("SDK spawn reached");};
+  const wrong={...f.plan,identity:{...f.plan.identity,Host:"wrong-host"}};
+  await assert.rejects(async()=>createMuseSdkHost({binaryPath:"/unused",managedBootstrap:wrong},spy),/managed local host mismatch/);
+  assert.equal(count,0);
+  assert.equal(await exists(f.marker),false);
 });
