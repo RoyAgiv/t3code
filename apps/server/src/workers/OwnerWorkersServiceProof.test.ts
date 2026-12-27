@@ -69,16 +69,26 @@ describe("dedicated owner Workers service proof issuer", () => {
       issuedAt: now / 1000,
       expiresAt: now / 1000 + 30,
     });
-    expect(NodeCrypto.verify(null, Buffer.from("macs-connect-t3-owner-service/v1\0" + payload),
-      f.keys.publicKey, Buffer.from(signature, "base64url"))).toBe(true);
+    expect(
+      NodeCrypto.verify(
+        null,
+        Buffer.from("macs-connect-t3-owner-service/v1\0" + payload),
+        f.keys.publicKey,
+        Buffer.from(signature, "base64url"),
+      ),
+    ).toBe(true);
     expect(f.reads()).toBe(2);
     expect(await f.issue(session, "createWorkers", bytes)).not.toBe(proof);
   });
 
   it("denies missing provisioning, wrong session scope and revoked owner", async () => {
     const f = fixture();
-    expect(await createOwnerWorkersServiceProofIssuer()(session, "createWorkers", bytes)).toBeNull();
-    expect(await f.issue({ ...session, scopes: ["orchestration:read"] }, "createWorkers", bytes)).toBeNull();
+    expect(
+      await createOwnerWorkersServiceProofIssuer()(session, "createWorkers", bytes),
+    ).toBeNull();
+    expect(
+      await f.issue({ ...session, scopes: ["orchestration:read"] }, "createWorkers", bytes),
+    ).toBeNull();
     expect(await f.issue({ ...session, subject: "other" }, "createWorkers", bytes)).toBeNull();
     const denied = createOwnerWorkersServiceProofIssuer({
       identityVerifier: { verify: async () => null },
@@ -92,7 +102,7 @@ describe("dedicated owner Workers service proof issuer", () => {
     let trustReads = 0;
     let revoked = false;
     const issue = createOwnerWorkersServiceProofIssuer({
-      identityVerifier: { verify: async () => revoked ? null : owner },
+      identityVerifier: { verify: async () => (revoked ? null : owner) },
       readSigningTrust: async () => {
         trustReads++;
         if (trustReads === 2) revoked = true;
@@ -111,11 +121,13 @@ describe("dedicated owner Workers service proof issuer", () => {
       let trustReads = 0;
       const mutable = Buffer.from(bytes);
       const issue = createOwnerWorkersServiceProofIssuer({
-        identityVerifier: { verify: async () => {
-          reads++;
-          if (failure === "body" && reads === 2) mutable[0] = 0;
-          return failure === "owner" && reads === 2 ? null : owner;
-        } },
+        identityVerifier: {
+          verify: async () => {
+            reads++;
+            if (failure === "body" && reads === 2) mutable[0] = 0;
+            return failure === "owner" && reads === 2 ? null : owner;
+          },
+        },
         readSigningTrust: async () => {
           trustReads++;
           return failure === "epoch" && trustReads === 2
