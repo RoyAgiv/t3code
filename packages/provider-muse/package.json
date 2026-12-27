@@ -12,6 +12,7 @@
     "./testing": "./src/testing.ts"
   },
   "scripts": {
+    "test:managed-bootstrap": "node --test src/server/test_managed_muse_host.mjs",
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
