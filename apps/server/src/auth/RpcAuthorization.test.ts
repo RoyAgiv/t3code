@@ -47,6 +47,12 @@ describe("RPC authorization scopes", () => {
   });
 
   it("requires operate for a Workers dispatch and read for its receipt", () => {
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.ownerDraftRead)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.ownerDraftWrite)).toBe(
+      AuthOrchestrationOperateScope,
+    );
     expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.createWorkers)).toBe(
       AuthOrchestrationOperateScope,
     );

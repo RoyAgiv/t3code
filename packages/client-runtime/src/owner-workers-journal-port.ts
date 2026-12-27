@@ -277,3 +277,58 @@ export async function createCanonicalOwnerWorkersPort(
     workerReceipt: (intent) => command(intent, "workerReceipt"),
   };
 }
+
+// Both clients use the same authenticated connection for the journal and
+// dispatch. A generic remembered environment cannot provide peer evidence.
+export interface OwnerWorkersRpcSession extends Pick<
+  OwnerWorkersCanonicalConnection,
+  "isCurrent" | "readiness" | "verifyReadiness" | "verifyResponse"
+> {
+  call(
+    method:
+      | "orchestration.ownerDraftRead"
+      | "orchestration.ownerDraftWrite"
+      | "orchestration.createWorkers"
+      | "orchestration.workerReceipt",
+    input: OwnerWorkersJournalRequest | OrchestrationV2CreateWorkersInput,
+  ): Promise<unknown>;
+}
+
+export function createSessionOwnerWorkersPort(session: OwnerWorkersRpcSession) {
+  let retired = false;
+  const current = async () => {
+    if (retired) return false;
+    try {
+      if ((await session.isCurrent()) === true && !retired) return true;
+    } catch {
+      retired = true;
+      return false;
+    }
+    retired = true;
+    return false;
+  };
+  const invoke = async (
+    method: "orchestration.createWorkers" | "orchestration.workerReceipt",
+    input: OrchestrationV2CreateWorkersInput,
+  ) => {
+    const raw = snapshot(await session.call(method, input));
+    const decoded = decodeOutcome(raw);
+    if (!same(decoded, raw)) throw Error("unexpected worker response");
+    return decoded;
+  };
+  return createCanonicalOwnerWorkersPort({
+    isCurrent: current,
+    readiness: () => session.readiness(),
+    verifyReadiness: (raw) => session.verifyReadiness(raw),
+    verifyResponse: (input, raw) => session.verifyResponse(input, raw),
+    request: (input) =>
+      session.call(
+        input.operation === "read" || input.operation === "resolveProject"
+          ? "orchestration.ownerDraftRead"
+          : "orchestration.ownerDraftWrite",
+        input,
+      ),
+    createWorkers: async (input) => invoke("orchestration.createWorkers", input),
+    workerReceipt: async (input) => invoke("orchestration.workerReceipt", input),
+  });
+}

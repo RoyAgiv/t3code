@@ -326,6 +326,7 @@ import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import type { WorkersGatewayService } from "./workers/WorkersGatewayService.ts";
+import { resolveOwnerPeerFactory } from "./workers/OwnerWorkersPeer.ts";
 import { resolveProvisionedWorkersGateway } from "./workers/WorkersGatewayProvisioning.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
@@ -1303,6 +1304,8 @@ export const OrchestrationReadWsRpcGroup = pickServerWsRpcGroup(ORCHESTRATION_RE
 
 const ORCHESTRATION_DISPATCH_WS_RPC_TAGS = [
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+  ORCHESTRATION_V2_WS_METHODS.ownerDraftRead,
+  ORCHESTRATION_V2_WS_METHODS.ownerDraftWrite,
   ORCHESTRATION_V2_WS_METHODS.createWorkers,
   ORCHESTRATION_V2_WS_METHODS.workerReceipt,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
@@ -3374,6 +3377,28 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                     ),
                 ),
               ),
+        [ORCHESTRATION_V2_WS_METHODS.ownerDraftRead]: (input) =>
+          workersGateway
+            ? Effect.tryPromise({
+                try: () => workersGateway.ownerDraft(currentSession, input),
+                catch: () =>
+                  new EnvironmentAuthorizationError({
+                    message: "Owner draft unavailable.",
+                    requiredScope: AuthOrchestrationReadScope,
+                  }),
+              })
+            : Effect.succeed(null),
+        [ORCHESTRATION_V2_WS_METHODS.ownerDraftWrite]: (input) =>
+          workersGateway
+            ? Effect.tryPromise({
+                try: () => workersGateway.ownerDraft(currentSession, input),
+                catch: () =>
+                  new EnvironmentAuthorizationError({
+                    message: "Owner draft unavailable.",
+                    requiredScope: AuthOrchestrationOperateScope,
+                  }),
+              })
+            : Effect.succeed(null),
         [ORCHESTRATION_V2_WS_METHODS.createWorkers]: (input) =>
           isReservedMacsConnectCommandId(input.commandId)
             ? Effect.fail(
@@ -5372,7 +5397,8 @@ export const layer = Layer.unwrap(
     const sql = yield* SqlClient.SqlClient;
     // One optional server-lifetime gateway preserves process-local coalescing.
     // No implicit transport or owner is constructed when provisioning is absent.
-    const workersGateway = yield* resolveProvisionedWorkersGateway();
+    const peerForSession = yield* resolveOwnerPeerFactory();
+    const workersGateway = peerForSession ? undefined : yield* resolveProvisionedWorkersGateway();
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
@@ -5387,7 +5413,7 @@ export const layer = Layer.unwrap(
                   reportProfiles,
                   connection.settingsClient,
                   connection.directFileAttachments,
-                  workersGateway,
+                  peerForSession ? peerForSession(connection.session) : workersGateway,
                 ),
               ),
             ).pipe(

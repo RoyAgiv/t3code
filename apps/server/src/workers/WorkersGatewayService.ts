@@ -12,7 +12,10 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
-import { isOwnerWorkerHost } from "@t3tools/contracts/ownerWorkersJournal";
+import {
+  isOwnerWorkerHost,
+  type OwnerWorkersJournalRequest,
+} from "@t3tools/contracts/ownerWorkersJournal";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 
 export class WorkersUnauthorizedError extends Schema.TaggedError<WorkersUnauthorizedError>()(
@@ -135,7 +138,10 @@ export interface WorkersEnrolledMappingSupplier {
   }> | null>;
 }
 
+type JournalResponse =
+  typeof import("@t3tools/contracts/orchestrationV2").OrchestrationV2RpcSchemas.ownerDraftRead.output.Type;
 export interface WorkersGatewayDeps {
+  readonly journal?: (input: OwnerWorkersJournalRequest) => Promise<JournalResponse>;
   readonly verifier: WorkersIdentityVerifier;
   readonly issuedBindingVerifier: WorkersIssuedBindingVerifier;
   readonly transport: WorkersGatewayTransport;
@@ -466,6 +472,22 @@ export class WorkersGatewayService {
       key.commandId,
       key.intentFingerprint,
     );
+  }
+
+  async ownerDraft(
+    session: AuthenticatedSession,
+    request: OwnerWorkersJournalRequest,
+  ): Promise<JournalResponse> {
+    const input = structuredClone(request);
+    if (!this.#deps.journal) return null;
+    const scope =
+      input.operation === "read" || input.operation === "resolveProject"
+        ? AuthOrchestrationReadScope
+        : AuthOrchestrationOperateScope;
+    const owner = await this.#ownerFor(session, scope);
+    const reply = structuredClone(await this.#deps.journal(input));
+    await this.#assertCurrentOwner(session, scope, owner);
+    return reply;
   }
 
   async createWorkers(

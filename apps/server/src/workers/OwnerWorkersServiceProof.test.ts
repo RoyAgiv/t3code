@@ -2,10 +2,16 @@
 import * as NodeCrypto from "node:crypto";
 import { AuthSessionId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
-import { describe, expect, it } from "vite-plus/test";
+import { it } from "@effect/vitest";
+import { describe, expect } from "vite-plus/test";
 
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import { createCloudLinkWorkersIdentityVerifier } from "./CloudLinkWorkersGateway.ts";
+import {
+  createSessionWorkersGateway,
+  WorkersPeerProvisioning,
+  resolveOwnerPeerFactory,
+} from "./OwnerWorkersPeer.ts";
 import { createOwnerWorkersServiceProofIssuer } from "./OwnerWorkersServiceProof.ts";
 
 const now = 1_800_000_000_000;
@@ -140,3 +146,54 @@ describe("dedicated owner Workers service proof issuer", () => {
     }
   });
 });
+
+it("binds the peer to a single owner session and rejects swapped or reappearing channel generations", async () => {
+  const f = fixture();
+  const binding = {
+    peerId: "f".repeat(64),
+    owner,
+    device: proofKeyThumbprint,
+    issuerEpoch: f.trust.issuerEpoch,
+    custodyEpoch: f.trust.custodyEpoch,
+    keyId: NodeCrypto.createHash("sha256")
+      .update(f.keys.publicKey.export({ type: "spki", format: "der" }))
+      .digest("hex"),
+    generation: "g1",
+  };
+  let calls = 0;
+  const server = createSessionWorkersGateway(session, f.identityVerifier, {
+    binding,
+    current: async () => binding,
+    readSigningTrust: async () => f.trust,
+    mappings: { candidatesFor: async () => null },
+    issuedBindingVerifier: { verify: async () => null },
+    exchange: async (pin, { Proof, Operation }) => {
+      calls++;
+      const proof = JSON.parse(Buffer.from(Proof.split(".")[0]!, "base64url").toString("utf8"));
+      return {
+        ...pin,
+        operation: Operation,
+        requestHash: proof.requestHash,
+        nonce: calls === 1 ? proof.nonce : "stale",
+        answer: { operation: "read", draftId: "new", state: "verified_absent" },
+      };
+    },
+  });
+  const input = { operation: "read" as const, draftId: "new" };
+  await expect(server!.ownerDraft({ ...session }, input)).rejects.toThrow();
+  expect(await server!.ownerDraft(session, input)).toMatchObject({ state: "verified_absent" });
+  expect(await server!.ownerDraft(session, input)).toBeNull();
+  binding.generation = "g2";
+  await expect(server!.ownerDraft(session, input)).rejects.toThrow();
+  binding.generation = "g1";
+  await expect(server!.ownerDraft(session, input)).rejects.toThrow();
+  expect(calls).toBe(2);
+});
+it.effect("does not construct an owner peer without an authenticated CloudLink", () =>
+  Effect.gen(function* () {
+    const factory = yield* resolveOwnerPeerFactory().pipe(
+      Effect.provideService(WorkersPeerProvisioning, { forSession: () => null }),
+    );
+    expect(factory?.(session)).toBeUndefined();
+  }),
+);

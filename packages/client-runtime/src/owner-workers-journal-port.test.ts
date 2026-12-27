@@ -14,7 +14,10 @@ import {
   type OwnerWorkersJournalResponse,
 } from "@t3tools/contracts/ownerWorkersJournal";
 import * as Schema from "effect/Schema";
-import { createCanonicalOwnerWorkersPort } from "./owner-workers-journal-port.ts";
+import {
+  createSessionOwnerWorkersPort,
+  createCanonicalOwnerWorkersPort,
+} from "./owner-workers-journal-port.ts";
 
 const decode = Schema.decodeUnknownSync(OrchestrationV2CreateWorkersInput);
 const saved = (draftId: string): OwnerWorkersJournalIntent => ({
@@ -342,4 +345,38 @@ describe("canonical owner Workers port contract", () => {
     expect(await a.createWorkers(d.intent)).toMatchObject({ status: "uncertain" });
     expect(f.dispatches()).toBe(0);
   });
+});
+
+it("preserves hostless RPC scope and permanently retires a disconnected owner port", async () => {
+  const f = fixture(),
+    { connection } = f.connect("test");
+  const calls: string[] = [];
+  let live = true;
+  const port = await createSessionOwnerWorkersPort({
+    ...connection,
+    isCurrent: async () => live,
+    call: async (method, input) => {
+      calls.push(method);
+      if ("operation" in input) return connection.request(input);
+      expect(input).toEqual(saved("new").intent);
+      return method === "orchestration.createWorkers"
+        ? connection.createWorkers(input)
+        : connection.workerReceipt(input);
+    },
+  });
+  expect(await port?.rememberIntent("new", saved("new"))).toBe("stored");
+  expect(await port?.workerReceipt(saved("new").intent)).toMatchObject({ reason: "not_started" });
+  expect(await port?.createWorkers(saved("new").intent)).toMatchObject({ status: "accepted" });
+  expect(calls).toEqual([
+    "orchestration.ownerDraftWrite",
+    "orchestration.ownerDraftRead",
+    "orchestration.workerReceipt",
+    "orchestration.ownerDraftRead",
+    "orchestration.createWorkers",
+  ]);
+  live = false;
+  await expect(port!.readIntent("new")).rejects.toThrow();
+  live = true;
+  await expect(port!.readIntent("new")).rejects.toThrow();
+  expect(calls).toHaveLength(5);
 });

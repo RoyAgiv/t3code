@@ -4541,6 +4541,8 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   subscribeThread: "orchestration.subscribeThread",
   subscribeCommandOutput: "orchestration.subscribeCommandOutput",
   subscribePromptSuggestion: "orchestration.subscribePromptSuggestion",
+  ownerDraftRead: "orchestration.ownerDraftRead",
+  ownerDraftWrite: "orchestration.ownerDraftWrite",
   createWorkers: "orchestration.createWorkers",
   workerReceipt: "orchestration.workerReceipt",
 } as const;
@@ -5409,7 +5411,82 @@ export class OrchestrationV2SearchThreadError extends Schema.TaggedError<Orchest
   }
 }
 
+const OwnerDraftSource = Schema.Struct({
+  environmentId: TrimmedNonEmptyString,
+  projectId: TrimmedNonEmptyString,
+});
+const OwnerDraftSaved = Schema.Struct({
+  ...OwnerDraftSource.fields,
+  intent: OrchestrationV2CreateWorkersInput,
+});
+const OwnerDraftWorker = Schema.Struct({
+  draftId: TrimmedNonEmptyString,
+  mode: Schema.Literal("workers"),
+  saved: OwnerDraftSaved,
+});
+const OwnerDraftLocal = Schema.Struct({
+  draftId: TrimmedNonEmptyString,
+  mode: Schema.Literal("macbook"),
+});
+const OwnerDraftRead = Schema.Union([
+  Schema.Struct({ operation: Schema.Literal("read"), draftId: TrimmedNonEmptyString }),
+  Schema.Struct({ operation: Schema.Literal("resolveProject"), source: OwnerDraftSource }),
+]);
+const OwnerDraftWrite = Schema.Union([
+  Schema.Struct({
+    operation: Schema.Literal("rememberWorkers"),
+    draftId: TrimmedNonEmptyString,
+    saved: OwnerDraftSaved,
+  }),
+  Schema.Struct({
+    operation: Schema.Literal("reserveExplicitLocal"),
+    draftId: TrimmedNonEmptyString,
+  }),
+]);
+const OwnerDraftResponse = Schema.NullOr(
+  Schema.Union([
+    Schema.Struct({
+      operation: Schema.Literal("resolveProject"),
+      state: Schema.Literal("verified"),
+      mapping: Schema.Struct({
+        ...OwnerDraftSource.fields,
+        logicalProjectId: TrimmedNonEmptyString,
+        repoIdentity: TrimmedNonEmptyString,
+      }),
+    }),
+    Schema.Struct({
+      operation: Schema.Literal("read"),
+      draftId: TrimmedNonEmptyString,
+      state: Schema.Literal("verified_absent"),
+    }),
+    Schema.Struct({
+      operation: Schema.Literal("read"),
+      draftId: TrimmedNonEmptyString,
+      state: Schema.Literal("present"),
+      entry: Schema.Union([OwnerDraftWorker, OwnerDraftLocal]),
+    }),
+    Schema.Struct({
+      operation: Schema.Literals(["rememberWorkers", "reserveExplicitLocal"]),
+      draftId: TrimmedNonEmptyString,
+      state: Schema.Literal("conflict"),
+    }),
+    Schema.Struct({
+      operation: Schema.Literal("rememberWorkers"),
+      draftId: TrimmedNonEmptyString,
+      state: Schema.Literals(["existing", "stored"]),
+      entry: OwnerDraftWorker,
+    }),
+    Schema.Struct({
+      operation: Schema.Literal("reserveExplicitLocal"),
+      draftId: TrimmedNonEmptyString,
+      state: Schema.Literals(["existing", "stored"]),
+      entry: OwnerDraftLocal,
+    }),
+  ]),
+);
 export const OrchestrationV2RpcSchemas = {
+  ownerDraftRead: { input: OwnerDraftRead, output: OwnerDraftResponse },
+  ownerDraftWrite: { input: OwnerDraftWrite, output: OwnerDraftResponse },
   searchThread: {
     input: OrchestrationV2SearchThreadInput,
     output: OrchestrationV2SearchThreadResult,
