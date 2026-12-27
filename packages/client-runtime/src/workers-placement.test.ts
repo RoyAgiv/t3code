@@ -23,6 +23,10 @@ describe("workers capacity", () => {
 
   it("defers on stale, skewed, null, or missing evidence", () => {
     expect(workersCapacityUnits(null, 0, NOW)).toBe(0);
+    expect(workersCapacityUnits(fresh({ sampledAt: NOW - 15_001 }), NOW, NOW)).toBe(0);
+    expect(workersCapacityUnits(fresh({ sampledAt: NOW + 5_001 }), NOW, NOW)).toBe(0);
+    expect(workersCapacityUnits(fresh({ cpuUtilization: Number.NaN }), NOW, NOW)).toBe(0);
+    expect(workersCapacityUnits(fresh({ diskFreeBytes: Number.NaN }), NOW, NOW)).toBe(0);
     expect(workersCapacityUnits(fresh(), NOW - 15_001, NOW)).toBe(0);
     expect(workersCapacityUnits(fresh(), NOW + 5_001, NOW)).toBe(0);
     expect(workersCapacityUnits(fresh({ cpuUtilization: null }), NOW, NOW)).toBe(0);
@@ -36,6 +40,7 @@ describe("workers capacity", () => {
 describe("workers reservation ledger", () => {
   it("reserves the last unit atomically for the first adjacent attempt only", () => {
     const ledger = new WorkersReservationLedger();
+    expect(ledger.tryBind("unknown", "worker-a", new Map([["worker-a", Number.NaN]]))).toBe(false);
     const capacity = new Map([["worker-a", 1]]);
     expect(ledger.tryBind("command-1", "worker-a", capacity)).toBe(true);
     expect(ledger.tryBind("command-2", "worker-a", capacity)).toBe(false);

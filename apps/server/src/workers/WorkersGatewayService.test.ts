@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Fixture of the native request bytes held by the receiving journal.
+import * as NodeCrypto from "node:crypto";
 import { AuthSessionId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   OrchestrationV2CreateWorkersInput,
@@ -44,18 +46,34 @@ const verifier: WorkersIdentityVerifier = {
 };
 
 const bound = {
-  Host: "worker-a",
+  Host: "hyde-linux-mini-m4-1",
   Environment_Id: "env-a",
   Native_Project_Id: "project-a",
 };
 
+const bodyFor = (intent: WorkersAuthorityIntent) =>
+  Buffer.from(
+    JSON.stringify({
+      Command_Id: "macs-connect-issued-v1:fixture-issued-command",
+      Request_Id: "fixture-issued-request",
+      Host: bound.Host,
+      intentFingerprint: intent.intentFingerprint,
+    }),
+  );
 const issuedBindingFor = (intent: WorkersAuthorityIntent) => ({
   ...intent,
   issuedCommandId: "macs-connect-issued-v1:fixture-issued-command",
   issuedRequestId: "fixture-issued-request",
   issuerEpoch: "fixture-epoch",
   custodyOriginId: "a".repeat(64),
-  inputSha256: "b".repeat(64),
+  inputSha256: NodeCrypto.createHash("sha256").update(bodyFor(intent)).digest("hex"),
+});
+const verified = (intent: WorkersAuthorityIntent) => ({
+  binding: issuedBindingFor(intent),
+  candidate: bound,
+  threadId: "thread-1",
+  custodyEpoch: "custody-1",
+  nativeInputBytes: bodyFor(intent),
 });
 const accepted = (intent: WorkersAuthorityIntent) => ({
   ...intent,
@@ -103,7 +121,7 @@ function harness(
   );
   const candidatesFor = vi.fn(async () => [
     {
-      host: "worker-a",
+      host: "hyde-linux-mini-m4-1",
       environmentId: "env-a",
       nativeProjectId: "project-a",
       placement: "worker" as const,
@@ -112,9 +130,7 @@ function harness(
   // Independent synthetic verifier models (but does not implement) the real
   // owner-issued durable mapping; it never trusts the raw claim as its answer.
   const issuedBindingVerifier = {
-    verify: vi.fn(async (intent: WorkersAuthorityIntent, _raw: unknown) =>
-      issuedBindingFor(intent),
-    ),
+    verify: vi.fn(async (intent: WorkersAuthorityIntent, _raw: unknown) => verified(intent)),
   };
   const deps = {
     verifier,
@@ -137,7 +153,7 @@ const input = {
 const expectedAccepted = {
   status: "accepted",
   receipt: {
-    host: "worker-a",
+    host: "hyde-linux-mini-m4-1",
     environmentId: EnvironmentId.make("env-a"),
     projectId: ProjectId.make("project-a"),
     threadId: ThreadId.make("thread-1"),
@@ -160,7 +176,9 @@ describe("workers gateway service", () => {
       Workers: {
         Logical_Project_Id: "github.com/example/repo",
         Repo_Identity: "github.com/example/repo",
-        Candidates: [{ Host: "worker-a", Environment_Id: "env-a", Native_Project_Id: "project-a" }],
+        Candidates: [
+          { Host: "hyde-linux-mini-m4-1", Environment_Id: "env-a", Native_Project_Id: "project-a" },
+        ],
       },
       Title: "Project",
       Message: "Hello workers",
@@ -477,12 +495,79 @@ describe("workers gateway service", () => {
     const witness = structuredClone(accepted(create.mock.calls[0]![1]));
     receipt.mockResolvedValue(witness);
     deps.issuedBindingVerifier.verify.mockImplementationOnce(async (intent) => {
-      witness.boundCandidate.Host = "worker-b";
-      witness.receipt.Host = "worker-b";
-      return issuedBindingFor(intent);
+      witness.boundCandidate.Host = "hyde-linux-mini-m1-1";
+      witness.receipt.Host = "hyde-linux-mini-m1-1";
+      return verified(intent);
     });
     expect(await service.workerReceipt(session(), input)).toEqual(expectedAccepted);
     expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects replay when the receipt and claimed worker change together after reservation", async () => {
+    const { service, receipt, create } = harness();
+    await service.createWorkers(session(), input);
+    const witness = structuredClone(accepted(create.mock.calls[0]![1]));
+    for (const changed of [
+      {
+        boundCandidate: { ...bound, Host: "hyde-linux-mini-m1-1" },
+        receipt: { ...witness.receipt, Host: "hyde-linux-mini-m1-1" },
+      },
+      {
+        boundCandidate: { ...bound, Environment_Id: "env-other" },
+        receipt: { ...witness.receipt, Environment_Id: "env-other" },
+      },
+      {
+        boundCandidate: { ...bound, Native_Project_Id: "other" },
+        receipt: { ...witness.receipt, Project_Id: "other" },
+      },
+      { receipt: { ...witness.receipt, Thread_Id: "thread-other" } },
+    ]) {
+      receipt.mockResolvedValue({ ...witness, ...changed });
+      expect(await service.workerReceipt(session(), input)).toMatchObject({
+        status: "uncertain",
+        reason: "receipt_unknown",
+      });
+    }
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses production, local and unrecognized host mappings before dispatch", async () => {
+    for (const host of [
+      "hyde-alienware-1",
+      "Alienware-1",
+      "alienware",
+      "macbook-pro-m1-pro",
+      "hyde-alienware-2",
+      "unknown",
+    ]) {
+      const { service, candidatesFor, create } = harness();
+      candidatesFor.mockResolvedValue([
+        { host, environmentId: "env-a", nativeProjectId: "project-a", placement: "worker" },
+      ]);
+      expect(await service.createWorkers(session(), input)).toMatchObject({
+        status: "unavailable",
+        reason: "no_eligible_workers",
+      });
+      expect(create).not.toHaveBeenCalled();
+    }
+  });
+
+  it("checks original native bytes and custody generation on replay", async () => {
+    const { service, create, deps } = harness();
+    await service.createWorkers(session(), input);
+    const proof = verified(create.mock.calls[0]![1]);
+    for (const changed of [
+      { nativeInputBytes: Buffer.concat([proof.nativeInputBytes, Buffer.from(" ")]) },
+      { nativeInputBytes: Buffer.from(JSON.stringify(input)) },
+      { custodyEpoch: "" },
+    ]) {
+      deps.issuedBindingVerifier.verify.mockResolvedValueOnce({ ...proof, ...changed });
+      expect(await service.workerReceipt(session(), input)).toMatchObject({
+        status: "uncertain",
+        reason: "receipt_unknown",
+      });
+    }
+    expect(create).toHaveBeenCalledOnce();
   });
 
   it("refuses missing issuer epochs even when the verifier returns the same incomplete claim", async () => {
@@ -491,7 +576,10 @@ describe("workers gateway service", () => {
     const witness = accepted(create.mock.calls[0]![1]);
     Object.assign(witness.issuedBinding, { issuerEpoch: undefined });
     receipt.mockResolvedValue(witness);
-    deps.issuedBindingVerifier.verify.mockResolvedValueOnce(witness.issuedBinding);
+    deps.issuedBindingVerifier.verify.mockResolvedValueOnce({
+      ...verified(create.mock.calls[0]![1]),
+      binding: witness.issuedBinding,
+    });
     await expect(service.workerReceipt(session(), input)).resolves.toMatchObject({
       status: "uncertain",
       reason: "receipt_unknown",
@@ -501,9 +589,9 @@ describe("workers gateway service", () => {
   it("does not let the transport rewrite the submitted worker mapping", async () => {
     const { service } = harness(async (wire, intent) => {
       const witness = structuredClone(accepted(intent));
-      Object.assign(wire.Workers.Candidates[0]!, { Host: "worker-b" });
-      witness.boundCandidate.Host = "worker-b";
-      witness.receipt.Host = "worker-b";
+      Object.assign(wire.Workers.Candidates[0]!, { Host: "hyde-linux-mini-m1-1" });
+      witness.boundCandidate.Host = "hyde-linux-mini-m1-1";
+      witness.receipt.Host = "hyde-linux-mini-m1-1";
       return witness;
     });
     await expect(service.createWorkers(session(), input)).resolves.toMatchObject({
@@ -599,7 +687,7 @@ describe("current CloudLink Workers identity composition", () => {
           active.delete(deviceA.sessionId);
           return [
             {
-              host: "worker-a",
+              host: "hyde-linux-mini-m4-1",
               environmentId: "env-a",
               nativeProjectId: "project-a",
               placement: "worker" as const,

@@ -1,3 +1,5 @@
+import type { OwnerPlacementPolicy } from "@t3tools/contracts/settings";
+import { isOwnerWorkerHost } from "@t3tools/contracts/ownerWorkersJournal";
 import type {
   OrchestrationV2CreateWorkersInput,
   OrchestrationV2WorkerReceipt,
@@ -63,7 +65,27 @@ export type OwnerWorkersResult =
   | { readonly status: "accepted"; readonly receipt: OrchestrationV2WorkerReceipt }
   | { readonly status: "blocked"; readonly reason: string };
 
-type OwnerWorkersRegistration = { readonly port: OwnerWorkersClientPort | null };
+/** Only the trusted owner session can supply a policy and a durable device marker.
+ * Install the profile before enabling the composer, even if the port is offline. */
+export interface OwnerWorkersProfile {
+  readonly policy: OwnerPlacementPolicy;
+  readonly marker: OwnerWorkersLocalMarker;
+}
+type OwnerWorkersRegistration = {
+  readonly port: OwnerWorkersClientPort | null;
+  readonly profile?: OwnerWorkersProfile;
+};
+const listeners = new Set<() => void>();
+export function subscribeOwnerWorkers(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+export function ownerWorkersProfile(): OwnerWorkersProfile | null {
+  return installedRegistration.profile ?? null;
+}
+
 let installedRegistration: OwnerWorkersRegistration = { port: null };
 const acceptedRegistrations = new WeakMap<OrchestrationV2WorkerReceipt, OwnerWorkersRegistration>();
 const isCurrent = (registration: OwnerWorkersRegistration): boolean =>
@@ -80,10 +102,25 @@ export function isCurrentOwnerWorkersReceipt(receipt: OrchestrationV2WorkerRecei
 /** Provisioning must use the authenticated owner scope + trusted authority transport.
  * No port is installed in this source candidate. A generic existing host RPC connection is not a port.
  */
-export function registerOwnerWorkersPort(port: OwnerWorkersClientPort | null): void {
+export function registerOwnerWorkersPort(
+  port: OwnerWorkersClientPort | null,
+  profile?: OwnerWorkersProfile,
+): void {
   // Every explicit registration is a new generation, including re-registering
   // the same object after disconnect. Only the trusted composition may install it.
-  installedRegistration = { port };
+  // A connection loss cannot turn a protected mobile draft into a generic
+  // remembered-environment send. Keep the surface locked until re-enrollment.
+  const active = profile ?? installedRegistration.profile;
+  installedRegistration = active
+    ? {
+        port: profile ? port : null,
+        profile: Object.freeze({
+          policy: snapshot(active.policy),
+          marker: active.marker,
+        }),
+      }
+    : { port };
+  for (const listener of listeners) listener();
 }
 
 const canonical = (value: unknown) =>
@@ -111,7 +148,7 @@ function accepted(
   const r = outcome.receipt;
   if (
     r.commandId !== commandId ||
-    !nonempty(r.host) ||
+    !isOwnerWorkerHost(r.host) ||
     !nonempty(r.environmentId) ||
     !nonempty(r.projectId) ||
     !nonempty(r.threadId) ||
@@ -137,7 +174,7 @@ async function execute(
   if (!/^[A-Za-z0-9:_%.-]{1,300}$/.test(commandId)) return blocked("invalid_draft_identity");
   // Owner port and source project may have disappeared since the draft was opened.
   // Recover the original saved authority intent, never rank a replacement.
-  const previous = await port.readIntent(draft.draftId);
+  const previous = snapshot(await port.readIntent(draft.draftId));
   if (!isCurrent(registration)) return blocked("owner_registration_changed");
   let intent: OrchestrationV2CreateWorkersInput;
   if (previous !== null) {
@@ -170,11 +207,15 @@ async function execute(
       message: draft.message,
       ...(draft.modelSelection === undefined ? {} : { modelSelection: draft.modelSelection }),
     };
-    const saved = { environmentId: draft.environmentId, projectId: draft.projectId, intent };
+    const saved = snapshot({
+      environmentId: draft.environmentId,
+      projectId: draft.projectId,
+      intent,
+    });
     const stored = await port.rememberIntent(draft.draftId, saved);
     if (!isCurrent(registration)) return blocked("owner_registration_changed");
     if (stored === "conflict" || stored === "unavailable") return blocked(stored);
-    const readback = await port.readIntent(draft.draftId);
+    const readback = snapshot(await port.readIntent(draft.draftId));
     if (!isCurrent(registration)) return blocked("owner_registration_changed");
     if (!readback || canonical(readback) !== canonical(saved)) return blocked("intent_not_durable");
     intent = readback.intent;
@@ -193,13 +234,33 @@ async function execute(
   return accepted(created, commandId, draft, registration);
 }
 
+// Capture before the first await. Draft editors and mutable RPC buffers may
+// change while a reservation is in flight. Never move the single-flight key.
+function snapshot<T>(value: T): T {
+  const copy = JSON.parse(canonical(value)) as T;
+  function freeze(entry: unknown): void {
+    if (entry === null || typeof entry !== "object") return;
+    for (const child of Object.values(entry)) freeze(child);
+    Object.freeze(entry);
+  }
+  freeze(copy);
+  return copy;
+}
+
 export async function submitOwnerWorkers(
-  draft: OwnerWorkersDraft,
+  source: OwnerWorkersDraft,
   marker: OwnerWorkersLocalMarker,
 ): Promise<OwnerWorkersResult> {
   const registration = installedRegistration;
   const port = registration.port;
-  if (port === null) return blocked("not_provisioned");
+  if (port === null || (registration.profile && marker !== registration.profile.marker))
+    return blocked("not_provisioned");
+  let draft: OwnerWorkersDraft;
+  try {
+    draft = snapshot(source);
+  } catch {
+    return blocked("incomplete_intent");
+  }
   if (draft.unsupportedContext) return blocked("attachments_or_context_unsupported");
   if (!draft.workerEnvironmentIds.length || !draft.heldEnvironmentIds.length)
     return blocked("owner_policy_unavailable");
@@ -237,7 +298,11 @@ export async function ownerWorkersLocalCanStart(
 ): Promise<boolean> {
   const registration = installedRegistration;
   const port = registration.port;
-  if (inFlight.has(draftId)) return false;
+  if (
+    inFlight.has(draftId) ||
+    (registration.profile && (!port || marker !== registration.profile.marker))
+  )
+    return false;
   // The device-local draft marker is durably set before any Workers create.
   // A genuinely explicit local-only draft may use the existing local path
   // when no owner transport is provisioned. A previously marked Workers
@@ -249,7 +314,7 @@ export async function ownerWorkersLocalCanStart(
       (markerReservation !== "created" && markerReservation !== "existing")
     )
       return false;
-    if (port === null) return true;
+    if (port === null) return registration.profile === undefined;
     const reserved = await port.reserveExplicitLocal(draftId);
     return isCurrent(registration) && reserved;
   } catch {

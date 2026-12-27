@@ -1641,9 +1641,8 @@ export default function ChatView(props: ChatViewProps) {
     (!draftThread?.branch || draftThread.environmentSelection === "auto") &&
     !draftThread?.worktreePath,
   );
-  // Exactly two choices (automatic or explicit-MacBook drafts): Automatic
-  // workers plus the configured darwin identity; unavailable stays disabled.
-  // Drafts owned elsewhere keep the full list and their exact owner.
+  // Restrict the menu on every owner draft, including drafts with context
+  // that cannot move. Existing threads never get a destination switch.
   const placementMacbookId =
     ownerPlacementPolicy !== null
       ? resolveMacbookEnvironmentId(
@@ -1655,11 +1654,7 @@ export default function ChatView(props: ChatViewProps) {
         )
       : null;
   const placementEnvironmentOptions =
-    ownerPlacementPolicy !== null &&
-    (automaticEnvironment ||
-      (draftThread?.environmentSelection === "manual" &&
-        placementMacbookId !== null &&
-        draftThread.environmentId === placementMacbookId))
+    ownerPlacementPolicy !== null && draftId !== null && !draftThread?.promotedTo
       ? (() => {
           const macbook = placementMacbookId
             ? logicalProjectEnvironments.find(
@@ -1669,14 +1664,15 @@ export default function ChatView(props: ChatViewProps) {
           // Enrolled but disconnected stays visible-yet-unavailable.
           const macbookConnected =
             macbook !== undefined &&
+            !ownerPlacementPolicy.heldEnvironmentIds.includes(macbook.environmentId) &&
             environmentById.get(macbook.environmentId)?.connection.phase === "connected";
           return macbook && macbookConnected
-            ? [{ ...macbook, label: "MacBook" }]
+            ? [{ ...macbook, label: gt`My MacBook` }]
             : [
                 {
                   environmentId: ownerPlacementPolicy.macbookEnvironmentId,
                   projectId: null,
-                  label: gt`MacBook unavailable`,
+                  label: gt`My MacBook unavailable`,
                   isPrimary: false,
                   machine: "laptop" as const,
                   disabled: true,
@@ -3469,6 +3465,15 @@ export default function ChatView(props: ChatViewProps) {
       "composer.cycleHost": ({ event }) => {
         if (!canChangeEnvironment) return false;
         if (event.repeat) return;
+        if (ownerPlacementPolicy) {
+          if (readPendingEnvironmentChange()) return;
+          if (draftThread?.environmentSelection === "manual") {
+            if (canAutoBalanceDraft) onAutoEnvironmentStable();
+          } else if (placementMacbookId) {
+            onEnvironmentChangeStable(ownerPlacementPolicy.macbookEnvironmentId);
+          }
+          return;
+        }
         const currentId = readPendingEnvironmentChange()?.environmentId ?? environmentId;
         const index = logicalProjectEnvironments.findIndex(
           (env) => env.environmentId === currentId,
@@ -4784,9 +4789,7 @@ export default function ChatView(props: ChatViewProps) {
                                     : {})}
                                   autoEnvironmentLabel={autoEnvironmentLabel}
                                   autoEnvironmentItemLabel={
-                                    ownerPlacementPolicy !== null
-                                      ? gt`Automatic workers`
-                                      : undefined
+                                    ownerPlacementPolicy !== null ? gt`Workers` : undefined
                                   }
                                   environmentOptionsOverride={placementEnvironmentOptions}
                                   onAutoEnvironment={
@@ -4891,9 +4894,7 @@ export default function ChatView(props: ChatViewProps) {
                   machineLocked={machineLocked}
                   availableEnvironments={logicalProjectEnvironments}
                   autoEnvironmentLabel={autoEnvironmentLabel}
-                  autoEnvironmentItemLabel={
-                    ownerPlacementPolicy !== null ? gt`Automatic workers` : undefined
-                  }
+                  autoEnvironmentItemLabel={ownerPlacementPolicy !== null ? gt`Workers` : undefined}
                   environmentOptionsOverride={placementEnvironmentOptions}
                   onAutoEnvironment={canAutoBalanceDraft ? onAutoEnvironmentStable : undefined}
                   {...(canChangeEnvironment

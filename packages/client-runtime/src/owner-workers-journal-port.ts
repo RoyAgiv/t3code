@@ -228,7 +228,7 @@ export async function createCanonicalOwnerWorkersPort(
       if (!intent) return unknown();
       const saved = await readIntent(draftId);
       if (!saved || !same(saved.intent, intent) || !(await checkReady())) return unknown();
-      const raw = await connection![operation](snapshot(intent));
+      const raw = snapshot(await connection![operation](snapshot(intent)));
       if (!(await current())) return unknown();
       const decoded = decodeOutcome(raw);
       const id = decoded.status === "accepted" ? decoded.receipt.commandId : decoded.commandId;

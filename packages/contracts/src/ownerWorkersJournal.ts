@@ -6,6 +6,19 @@ import type {
 /** Private protocol contract. No endpoint, issuer, session or storage is installed. */
 export const OWNER_WORKERS_JOURNAL_PROTOCOL = "owner-workers-journal/v1" as const;
 
+/** Outer ceiling for this owner's native Workers feature. Live enrollment,
+ * admission, holds and exact project mapping must further restrict it.
+ * Never infer a destination from an alias, model or display name.
+ */
+export function isOwnerWorkerHost(value: unknown): value is string {
+  return (
+    value === "hyde-linux-mini-m4-1" ||
+    value === "hyde-linux-mini-m1-1" ||
+    value === "hyde-linux-corsair-2014" ||
+    value === "hyde-xps-1"
+  );
+}
+
 export interface OwnerWorkersJournalIntent {
   readonly environmentId: string;
   readonly projectId: string;

@@ -356,14 +356,20 @@ function fail(chat: QueuedNewChat, message: string) {
  */
 async function ownerOutboxMayDispatch(chat: QueuedNewChat): Promise<boolean> {
   const policy = readPreferences().ownerPlacementPolicy;
-  if (!policy) return (await mobileOwnerWorkersMarker.read(chat.threadId)) !== "workers";
+  if (!policy)
+    return (
+      chat.ownerExplicitMacbook !== true &&
+      (await mobileOwnerWorkersMarker.read(chat.threadId)) === "absent" &&
+      !readPreferences().ownerPlacementPolicy
+    );
   const config = appAtomRegistry.get(serverEnvironment.configValueAtom(chat.environmentId));
   return (
     chat.ownerExplicitMacbook === true &&
     chat.environmentId === policy.macbookEnvironmentId &&
     !policy.heldEnvironmentIds.includes(chat.environmentId) &&
     config?.environment.platform.os === "darwin" &&
-    (await ownerWorkersLocalCanStart(chat.threadId, mobileOwnerWorkersMarker))
+    (await ownerWorkersLocalCanStart(chat.threadId, mobileOwnerWorkersMarker)) &&
+    readPreferences().ownerPlacementPolicy === policy
   );
 }
 

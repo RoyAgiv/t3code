@@ -1,6 +1,6 @@
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { DraftEnvironmentControl } from "./DraftEnvironmentControl";
+import { DraftEnvironmentControl, OwnerPlacementControl } from "./DraftEnvironmentControl";
 import { NativeScrollEdgeEffectsContext } from "../../native/NativeScrollViewMarker";
 import { DraftThreadHeader } from "./DraftThreadHeader";
 import { useComposerAttachmentActions } from "../../state/use-composer-attachment-actions";
@@ -33,7 +33,15 @@ import {
   usePreventRemove,
   useRoute,
 } from "@react-navigation/native";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  isCurrentOwnerWorkersReceipt,
+  ownerWorkersLocalCanStart,
+  ownerWorkersProfile,
+  subscribeOwnerWorkers,
+  submitOwnerWorkers,
+} from "@t3tools/client-runtime/owner-workers-client";
+import { isSameRepository } from "./new-task-project-selection";
 import { Platform, Pressable, View } from "react-native";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { KeyboardController, KeyboardStickyView } from "react-native-keyboard-controller";
@@ -392,13 +400,70 @@ export function NewTaskDraftScreen(props: {
   const isComposerInteractionLocked =
     isIncomingShareTransferPending || flow.submitting || isImportingContext;
   const { environments, selectedEnvironmentId, switchEnvironment, switchingToEnvironmentId } = flow;
+  const owner = useSyncExternalStore(subscribeOwnerWorkers, ownerWorkersProfile);
+  const macId = owner?.policy.macbookEnvironmentId ?? null;
+  const macRuntime = useRemoteEnvironmentRuntime(macId);
+  const macConfig = useEnvironmentServerConfig(macId);
+  const canOperateMac = useEnvironmentScope(macId, AuthOrchestrationOperateScope);
+  const [localChoice, setLocalChoice] = useState<{
+    draft: string;
+    project: string;
+    owner: NonNullable<typeof owner>;
+  } | null>(null);
+  const explicitLocal =
+    !!owner &&
+    localChoice?.owner === owner &&
+    localChoice.draft === flow.draftKey &&
+    localChoice.project === selectedProject?.id &&
+    selectedProject?.environmentId === macId;
+  const macCopies =
+    macId && selectedProject
+      ? projects.filter(
+          (project) =>
+            project.environmentId === macId &&
+            (selectedProject.environmentId === macId
+              ? project.id === selectedProject.id
+              : isSameRepository(project, selectedProject)),
+        )
+      : [];
+  const localProject =
+    macCopies.length === 1 &&
+    macId &&
+    owner &&
+    !owner.policy.heldEnvironmentIds.includes(macId) &&
+    macConfig?.environment.platform.os === "darwin" &&
+    macRuntime?.connectionState === "connected" &&
+    canOperateMac
+      ? macCopies[0]
+      : undefined;
+  const chooseMacBook = () => {
+    const key = flow.draftKey;
+    if (
+      !owner ||
+      !key ||
+      isComposerInteractionLocked ||
+      !localProject ||
+      owner !== ownerWorkersProfile() ||
+      !navigation.isFocused() ||
+      flow.getSelectedProjectKey() !== selectedProjectKey
+    )
+      return;
+    setProject(localProject);
+    setLocalChoice({ draft: key, project: localProject.id, owner });
+  };
   const cycleEnvironment = () => {
+    if (owner) {
+      if (isComposerInteractionLocked) return true;
+      if (explicitLocal) setLocalChoice(null);
+      else chooseMacBook();
+      return true;
+    }
     if (isComposerInteractionLocked) return true;
     const next = nextEnvironmentId(environments, switchingToEnvironmentId ?? selectedEnvironmentId);
     if (next !== null) void switchEnvironment(next);
     return true;
   };
-  const cycleEnvironmentCommands = environments.length > 1 ? (["cycleHost"] as const) : [];
+  const cycleEnvironmentCommands = owner || environments.length > 1 ? (["cycleHost"] as const) : [];
   useHardwareKeyboardCommand(cycleEnvironmentCommands, cycleEnvironment);
   const preventRemove =
     (isIncomingShareHoldingRoute && !isProjectPickerReturnActive) || flow.submitting;
@@ -698,6 +763,97 @@ export function NewTaskDraftScreen(props: {
       return null;
     }
 
+    // Owner Workers creates the first turn at the gateway. Never enqueue it
+    // a second time or open a guessed local thread when the response is lost.
+    if (owner !== ownerWorkersProfile()) return null;
+    if (owner) {
+      const draftBytes = JSON.stringify(draft);
+      const stillCurrent = () =>
+        owner === ownerWorkersProfile() &&
+        navigation.isFocused() &&
+        flow.getSelectedProjectKey() === selectedProjectKey &&
+        !appAtomRegistry.get(composerContextImportsAtom)[draftKey] &&
+        JSON.stringify(getComposerDraftSnapshot(draftKey)) === draftBytes;
+      flow.setSubmitting(true);
+      if (explicitLocal) {
+        const reserved =
+          localProject &&
+          !queuesInsteadOfStarting &&
+          selectedProject.environmentId === macId &&
+          (await ownerWorkersLocalCanStart(draftKey, owner.marker));
+        flow.setSubmitting(false);
+        if (
+          !reserved ||
+          !stillCurrent() ||
+          !readEnvironmentScope(selectedProject.environmentId, AuthOrchestrationOperateScope)
+        ) {
+          Dialog.alert(
+            gt`My MacBook unavailable`,
+            gt`Your draft is saved. Check the connection and the original request before trying again.`,
+          );
+          return null;
+        }
+      } else {
+        const result = await submitOwnerWorkers(
+          {
+            draftId: draftKey,
+            environmentId: selectedProject.environmentId,
+            projectId: selectedProject.id,
+            title: initialMessageText.split("\n")[0]!.slice(0, 200),
+            message: initialMessageText,
+            modelSelection,
+            workerEnvironmentIds: owner.policy.workerEnvironmentIds,
+            heldEnvironmentIds: owner.policy.heldEnvironmentIds,
+            macbookEnvironmentId: owner.policy.macbookEnvironmentId,
+            unsupportedContext: !!(
+              draft.attachments.length ||
+              draft.context?.records?.length ||
+              draft.freshContext ||
+              workspaceMode !== "local" ||
+              workspaceSelection.worktreePath ||
+              workspaceSelection.repositories ||
+              (workspaceSelection.branch && !workspaceSelection.followsCurrentCheckout) ||
+              flow.isScratchDraft ||
+              flow.pullRequestReference
+            ),
+          },
+          owner.marker,
+        ).catch(() => ({ status: "blocked" as const, reason: "receipt_unknown" }));
+        flow.setSubmitting(false);
+        if (result.status !== "accepted") {
+          Dialog.alert(
+            gt`Workers`,
+            result.reason === "pending"
+              ? gt`The request is pending. Check this draft again for its thread.`
+              : result.reason === "attachments_or_context_unsupported"
+                ? gt`Send plain text from an existing checkout to use Workers. Your draft is saved.`
+                : gt`No thread was confirmed. Retry this same draft to check the original request.`,
+          );
+          return null;
+        }
+        if (!isCurrentOwnerWorkersReceipt(result.receipt)) return null;
+        if (!stillCurrent()) {
+          Dialog.alert(
+            gt`Workers`,
+            gt`The thread was accepted. Your changed draft is saved. Do not resend it.`,
+          );
+          return null;
+        }
+        promptInputRef.current?.blur();
+        navigation.dispatch(
+          CommonActions.setParams(
+            submittedThreadParams(result.receipt.environmentId, result.receipt.threadId),
+          ),
+        );
+        abortComposerDraftOperations(draftKey);
+        clearComposerDraftContent(draftKey, {
+          clearModelSelection: true,
+          clearWorkspaceSelection: true,
+        });
+        // No locally authored message ID. Skip local awareness/refresh hooks.
+        return null;
+      }
+    }
     const message = flow.buildPendingTaskMessage(creationMetadata, {
       currentCheckoutBranch: queuesInsteadOfStarting ? null : flow.currentCheckoutBranchName,
     });
@@ -771,7 +927,15 @@ export function NewTaskDraftScreen(props: {
     navigation.navigate(routeName);
   };
 
-  const environmentControl = (
+  const environmentControl = owner ? (
+    <OwnerPlacementControl
+      explicitLocal={explicitLocal}
+      localAvailable={!!localProject}
+      disabled={isComposerInteractionLocked}
+      onMacBook={chooseMacBook}
+      onWorkers={() => setLocalChoice(null)}
+    />
+  ) : (
     <DraftEnvironmentControl
       connectionState={connectionState}
       label={selectedEnvironmentLabel}

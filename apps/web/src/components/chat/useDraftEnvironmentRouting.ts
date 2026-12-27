@@ -601,12 +601,12 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
   const autoEnvironmentLabel = automaticEnvironment
     ? ownerPlacementPolicy
       ? !needsLoadBalancing
-        ? gt`Automatic workers`
+        ? gt`Workers`
         : loadBalancing.pending
           ? gt`Checking workers…`
           : loadBalancing.failed
-            ? gt`Automatic workers unavailable`
-            : gt`Automatic workers`
+            ? gt`Workers unavailable`
+            : gt`Workers`
       : !needsLoadBalancing
         ? gt`Auto balance`
         : loadBalancing.pending
@@ -618,6 +618,16 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
 
   const onEnvironmentChange = (nextEnvironmentId: EnvironmentId) => {
     if (envLocked || !draftId || sendInFlightRef.current) return;
+    if (ownerPlacementPolicy) {
+      const workstation = environmentById.get(nextEnvironmentId);
+      if (
+        nextEnvironmentId !== ownerPlacementPolicy.macbookEnvironmentId ||
+        ownerPlacementPolicy.heldEnvironmentIds.includes(nextEnvironmentId) ||
+        workstation?.serverConfig?.environment.platform.os !== "darwin" ||
+        workstation.connection.phase !== "connected"
+      )
+        return;
+    }
     const originalDraft = getDraftSession(draftId);
     if (!originalDraft || originalDraft.promotedTo) return;
     const target = logicalProjectEnvironments.find(

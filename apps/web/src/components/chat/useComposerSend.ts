@@ -504,7 +504,7 @@ export function useComposerSend(input: ComposerSendInput) {
       !ownerPlacementPolicy &&
       isLocalDraftThread &&
       draftId &&
-      (await webOwnerWorkersMarker.read(draftId)) === "workers"
+      (await webOwnerWorkersMarker.read(draftId)) !== "absent"
     ) {
       toastManager.add({
         type: "warning",
@@ -528,11 +528,14 @@ export function useComposerSend(input: ComposerSendInput) {
         let localAllowed = false;
         try {
           const eligible = refreshBeforeSend(isGitRepo);
-          if (eligible === null || (await eligible) !== true) return;
-          localAllowed = await ownerWorkersLocalCanStart(draftId, webOwnerWorkersMarker);
-        } finally {
-          sendInFlightRef.current = false;
+          localAllowed =
+            eligible !== null &&
+            (await eligible) === true &&
+            (await ownerWorkersLocalCanStart(draftId, webOwnerWorkersMarker));
+        } catch {
+          localAllowed = false;
         }
+        sendInFlightRef.current = false;
         const latest = useComposerDraftStore.getState().getDraftSession(draftId);
         if (
           !localAllowed ||
@@ -583,18 +586,31 @@ export function useComposerSend(input: ComposerSendInput) {
             },
             webOwnerWorkersMarker,
           );
-        } finally {
-          sendInFlightRef.current = false;
+        } catch {
+          result = { status: "blocked", reason: "receipt_unknown" };
         }
+        sendInFlightRef.current = false;
         const unchanged =
           finishWatching() === "ready" && currentRouteThreadKeyRef.current === routeThreadKey;
         if (result.status !== "accepted" || !isCurrentOwnerWorkersReceipt(result.receipt)) {
+          const reason = result.status === "blocked" ? result.reason : "receipt_unknown";
           toastManager.add({
             type: "warning",
-            title: m(msg("Automatic workers unavailable")),
-            description: m(
-              msg("The draft is unchanged. Retry this same draft to check its status."),
-            ),
+            title: m(msg("Workers")),
+            description:
+              reason === "pending"
+                ? m(msg("Your request is pending. Check this draft again for its thread."))
+                : reason === "attachments_or_context_unsupported"
+                  ? m(
+                      msg(
+                        "Send plain text from an existing checkout to use Workers. Your draft is saved.",
+                      ),
+                    )
+                  : m(
+                      msg(
+                        "No thread was confirmed. Retry this same draft to check the original request.",
+                      ),
+                    ),
           });
           return;
         }
@@ -618,6 +634,7 @@ export function useComposerSend(input: ComposerSendInput) {
             actionProps: {
               children: m(msg("Open")),
               onClick: () => {
+                if (!isCurrentOwnerWorkersReceipt(result.receipt)) return;
                 void navigate({
                   to: "/$environmentId/$threadId",
                   params: buildThreadRouteParams(target),

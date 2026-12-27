@@ -11,12 +11,28 @@ export function workersCapacityUnits(
   now: number,
 ): number {
   if (!snapshot) return 0;
-  const sampledAt = receivedAt > 0 ? receivedAt : snapshot.sampledAt;
-  if (now - sampledAt > 15_000 || sampledAt > now + 5_000) return 0;
-  if (snapshot.cpuUtilization === null || snapshot.cpuCount <= 0) return 0;
+  // Refreshing a cached row must not refresh its measurement.
+  const fresh = (time: number) =>
+    Number.isSafeInteger(time) && time > 0 && now - time <= 15_000 && time <= now + 5_000;
+  if (
+    !Number.isSafeInteger(now) ||
+    !fresh(snapshot.sampledAt) ||
+    (receivedAt !== 0 && !fresh(receivedAt))
+  )
+    return 0;
+  if (
+    snapshot.cpuUtilization === null ||
+    !Number.isFinite(snapshot.cpuUtilization) ||
+    snapshot.cpuUtilization < 0 ||
+    snapshot.cpuUtilization > 1 ||
+    !Number.isSafeInteger(snapshot.cpuCount) ||
+    snapshot.cpuCount <= 0
+  )
+    return 0;
   if (
     snapshot.diskFreeBytes === undefined ||
     snapshot.diskFreeBytes === null ||
+    !Number.isFinite(snapshot.diskFreeBytes) ||
     snapshot.diskFreeBytes <= 0
   )
     return 0;
@@ -59,7 +75,8 @@ export class WorkersReservationLedger {
     const bound = this.#bindings.get(commandId);
     if (bound !== undefined) return bound === environmentId;
     const capacity = capacityByEnvironment.get(environmentId) ?? 0;
-    if (this.reservedCount(environmentId) >= capacity) return false;
+    if (!Number.isSafeInteger(capacity) || this.reservedCount(environmentId) >= capacity)
+      return false;
     this.#bindings.set(commandId, environmentId);
     return true;
   }

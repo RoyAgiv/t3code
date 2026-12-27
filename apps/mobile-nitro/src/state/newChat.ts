@@ -460,7 +460,12 @@ export async function startNewChat(input: {
     input.isGitRepo !== false &&
     (draft.startFromOrigin ?? projectSettingsOf(config, project).newWorktreesStartFromOrigin);
   const ownerPolicy = readPreferences().ownerPlacementPolicy;
-  if (!ownerPolicy && (await mobileOwnerWorkersMarker.read(draft.threadId)) === "workers")
+  if (
+    !ownerPolicy &&
+    (draft.ownerPlacement !== undefined ||
+      (await mobileOwnerWorkersMarker.read(draft.threadId)) !== "absent" ||
+      readPreferences().ownerPlacementPolicy)
+  )
     return { failure: mNow(msg("Resolve the original Workers draft before changing placement.")) };
   if (ownerPolicy) {
     if (draft.ownerPlacement !== "macbook") {

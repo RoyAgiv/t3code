@@ -29,17 +29,17 @@ const draft: OwnerWorkersDraft = {
   message: "hello",
   modelSelection: model,
   unsupportedContext: false,
-  workerEnvironmentIds: ["env-a2"],
+  workerEnvironmentIds: ["env-m4"],
   heldEnvironmentIds: ["a1"],
   macbookEnvironmentId: "mbp",
 };
 const accepted = {
   status: "accepted" as const,
   receipt: {
-    host: "a2",
-    environmentId: EnvironmentId.make("env-a2"),
-    projectId: ProjectId.make("p-a2"),
-    threadId: ThreadId.make("thread-a2"),
+    host: "hyde-linux-mini-m4-1",
+    environmentId: EnvironmentId.make("env-m4"),
+    projectId: ProjectId.make("p-m4"),
+    threadId: ThreadId.make("thread-m4"),
     commandId: "workers-draft-1",
   },
 };
@@ -145,6 +145,29 @@ describe("owner Workers client authority", () => {
       });
     expect(f.calls.filter((call) => call === "create")).toHaveLength(1);
     expect(f.calls.filter((call) => call === "resolve")).toHaveLength(1);
+    registerOwnerWorkersPort(null);
+  });
+
+  it("keeps the original draft, command key and roster when the caller edits during a marker write", async () => {
+    const f = fixture();
+    registerOwnerWorkersPort(f.port);
+    const pending = { ...draft, workerEnvironmentIds: [...draft.workerEnvironmentIds] };
+    const operation = submitOwnerWorkers(pending, f.marker);
+    pending.draftId = "another-draft";
+    pending.message = "changed";
+    pending.workerEnvironmentIds.length = 0;
+    expect(await operation).toMatchObject({ reason: "receipt_unknown" });
+    expect((await f.port.readIntent(draft.draftId))?.intent.message).toBe(draft.message);
+    expect(await submitOwnerWorkers(draft, f.marker)).toEqual(accepted);
+    registerOwnerWorkersPort(null);
+  });
+
+  it("never adopts a production host even under an allowed environment id", async () => {
+    const f = fixture();
+    registerOwnerWorkersPort(f.port);
+    f.setReceipt({ ...accepted, receipt: { ...accepted.receipt, host: "hyde-alienware-1" } });
+    expect(await submitOwnerWorkers(draft, f.marker)).toMatchObject({ reason: "receipt_unknown" });
+    expect(f.calls).not.toContain("create");
     registerOwnerWorkersPort(null);
   });
 

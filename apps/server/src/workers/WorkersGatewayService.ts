@@ -12,6 +12,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
+import { isOwnerWorkerHost } from "@t3tools/contracts/ownerWorkersJournal";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 
 export class WorkersUnauthorizedError extends Schema.TaggedError<WorkersUnauthorizedError>()(
@@ -74,8 +75,20 @@ export interface WorkersIssuedBinding extends WorkersAuthorityIntent {
  * it verifies that request's exact allocation; for accepted it proves that the
  * unmodified native receipt belongs to the issued request. No default verifier.
  */
+export interface VerifiedWorkersReservation {
+  readonly binding: WorkersIssuedBinding;
+  /** Original issued native input held in custody, never the service-proof
+   * envelope or the application intent. The verifier checks its semantics
+   * and active custody generation before returning this private snapshot. */
+  readonly nativeInputBytes: Uint8Array;
+  readonly custodyEpoch: string;
+  readonly candidate: WorkersGatewayWireCandidate;
+  /** From the independent durable receipt. Null only while pending. */
+  readonly threadId: string | null;
+}
+
 export interface WorkersIssuedBindingVerifier {
-  verify(key: WorkersAuthorityIntent, witness: unknown): Promise<WorkersIssuedBinding | null>;
+  verify(key: WorkersAuthorityIntent, witness: unknown): Promise<VerifiedWorkersReservation | null>;
 }
 
 /**
@@ -180,7 +193,7 @@ function candidateMatches(
 function readCandidate(raw: unknown): WorkersGatewayWireCandidate | null {
   if (
     !isRecord(raw) ||
-    !isNonemptyString(raw.Host) ||
+    !isOwnerWorkerHost(raw.Host) ||
     !isNonemptyString(raw.Environment_Id) ||
     !isNonemptyString(raw.Native_Project_Id)
   )
@@ -257,13 +270,18 @@ async function observe(
   const claim = raw.issuedBinding;
   if (!isRecord(claim)) return { state: "unknown" };
   const intent = { ...key, intentFingerprint: raw.intentFingerprint };
-  let binding: WorkersIssuedBinding | null;
+  let proof: VerifiedWorkersReservation | null;
   try {
-    binding = structuredClone(await verifier.verify(Object.freeze(intent), raw));
+    proof = structuredClone(await verifier.verify(Object.freeze(intent), raw));
   } catch {
     return { state: "unknown" };
   }
+  const binding = proof?.binding;
+  const reserved = readCandidate(proof?.candidate);
   if (
+    !proof ||
+    !reserved ||
+    (submitted && !submitted.some((candidate) => candidateMatches(candidate, reserved))) ||
     !binding ||
     binding.ownerAccountId !== key.ownerAccountId ||
     binding.commandId !== key.commandId ||
@@ -277,6 +295,13 @@ async function observe(
     !/^[A-Za-z0-9][A-Za-z0-9:_.@%-]{0,199}$/.test(binding.issuerEpoch) ||
     !isFingerprint(binding.custodyOriginId) ||
     !isFingerprint(binding.inputSha256) ||
+    !isNonemptyString(proof.custodyEpoch) ||
+    !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/.test(proof.custodyEpoch) ||
+    !(proof.nativeInputBytes instanceof Uint8Array) ||
+    !proof.nativeInputBytes.byteLength ||
+    proof.nativeInputBytes.byteLength > 262144 ||
+    NodeCrypto.createHash("sha256").update(proof.nativeInputBytes).digest("hex") !==
+      binding.inputSha256 ||
     Object.keys(claim).length !== 8 ||
     (
       [
@@ -292,13 +317,20 @@ async function observe(
     ).some((field) => !Object.hasOwn(claim, field) || claim[field] !== binding[field])
   )
     return { state: "unknown" };
-  if (raw.state === "pending") return { state: "pending", fingerprint: raw.intentFingerprint };
+  if (raw.state === "pending") {
+    if (
+      proof.threadId !== null ||
+      Object.hasOwn(raw, "receipt") ||
+      Object.hasOwn(raw, "boundCandidate")
+    )
+      return { state: "unknown" };
+    return { state: "pending", fingerprint: raw.intentFingerprint };
+  }
   const bound = readCandidate(raw.boundCandidate);
-  if (!bound || (submitted && !submitted.some((candidate) => candidateMatches(candidate, bound))))
-    return { state: "unknown" };
+  if (!bound || !candidateMatches(reserved, bound)) return { state: "unknown" };
   const receipt = validateReceipt(raw.receipt, binding, bound);
-  return receipt
-    ? { state: "accepted", fingerprint: raw.intentFingerprint, receipt }
+  return receipt && proof.threadId === receipt.threadId
+    ? { state: "accepted", fingerprint: raw.intentFingerprint, receipt: Object.freeze(receipt) }
     : { state: "unknown" };
 }
 
@@ -392,7 +424,7 @@ export class WorkersGatewayService {
       enrolled.some(
         (candidate) =>
           candidate.placement !== "worker" ||
-          !isNonemptyString(candidate.host) ||
+          !isOwnerWorkerHost(candidate.host) ||
           !isNonemptyString(candidate.environmentId) ||
           !isNonemptyString(candidate.nativeProjectId),
       ) ||

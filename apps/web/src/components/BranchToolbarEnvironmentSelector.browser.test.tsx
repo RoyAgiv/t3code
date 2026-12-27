@@ -178,15 +178,15 @@ function PlacementHarness({
     {
       environmentId: MACBOOK,
       projectId: ProjectId.make("project-macbook"),
-      label: "MacBook",
+      label: "My MacBook",
       machine: "laptop",
       isPrimary: false,
     },
   ];
   return (
     <BranchToolbarEnvironmentSelector
-      {...(automatic ? { autoEnvironmentLabel: "Automatic workers" } : {})}
-      autoEnvironmentItemLabel="Automatic workers"
+      {...(automatic ? { autoEnvironmentLabel: "Workers" } : {})}
+      autoEnvironmentItemLabel="Workers"
       onAutoEnvironment={onAutoEnvironment}
       envLocked={false}
       environmentId={WORKER}
@@ -196,7 +196,7 @@ function PlacementHarness({
   );
 }
 
-it("offers exactly Automatic workers and MacBook under owner placement", async () => {
+it("offers only Workers and My MacBook under owner placement", async () => {
   const onAutoEnvironment = vi.fn();
   const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
 
@@ -218,15 +218,15 @@ it("offers exactly Automatic workers and MacBook under owner placement", async (
       .elements()
       .map((element) => element.textContent?.trim());
 
-  await expect.poll(optionLabels).toEqual(["Automatic workers", "MacBook"]);
+  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook"]);
 
   // Choosing MacBook routes by its exact enrolled identity, from any origin.
-  await page.getByRole("option", { name: "MacBook" }).click();
+  await page.getByRole("option", { name: "My MacBook" }).click();
   expect(onEnvironmentChange).toHaveBeenCalledWith(MACBOOK);
   expect(onAutoEnvironment).not.toHaveBeenCalled();
 });
 
-it("names the automatic item Automatic workers while placed on MacBook", async () => {
+it("keeps Workers available while placed on My MacBook", async () => {
   const onAutoEnvironment = vi.fn();
   const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
 
@@ -248,7 +248,7 @@ it("names the automatic item Automatic workers while placed on MacBook", async (
       .elements()
       .map((element) => element.textContent?.trim());
 
-  await expect.poll(optionLabels).toEqual(["Automatic workers", "MacBook"]);
+  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook"]);
 });
 
 it("shows an unavailable MacBook as a disabled choice instead of omitting it", async () => {
@@ -257,8 +257,8 @@ it("shows an unavailable MacBook as a disabled choice instead of omitting it", a
 
   await using screen = await render(
     <BranchToolbarEnvironmentSelector
-      autoEnvironmentLabel="Automatic workers"
-      autoEnvironmentItemLabel="Automatic workers"
+      autoEnvironmentLabel="Workers"
+      autoEnvironmentItemLabel="Workers"
       onAutoEnvironment={onAutoEnvironment}
       envLocked={false}
       environmentId={WORKER}
@@ -266,7 +266,7 @@ it("shows an unavailable MacBook as a disabled choice instead of omitting it", a
         {
           environmentId: MACBOOK,
           projectId: null,
-          label: "MacBook unavailable",
+          label: "My MacBook unavailable",
           machine: "laptop",
           isPrimary: false,
           disabled: true,
@@ -286,9 +286,9 @@ it("shows an unavailable MacBook as a disabled choice instead of omitting it", a
       .elements()
       .map((element) => element.textContent?.trim());
 
-  await expect.poll(optionLabels).toEqual(["Automatic workers", "MacBook unavailable"]);
+  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook unavailable"]);
   await expect
-    .element(page.getByRole("option", { name: "MacBook unavailable" }))
+    .element(page.getByRole("option", { name: "My MacBook unavailable" }))
     .toHaveAttribute("data-disabled");
   expect(onEnvironmentChange).not.toHaveBeenCalled();
 });

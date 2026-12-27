@@ -52,15 +52,12 @@ export interface WorkersGatewayCandidate {
   readonly projectId: string;
 }
 
-let registeredTransport: WorkersGatewayTransport | null = null;
+let registration: { readonly transport: WorkersGatewayTransport } | null = null;
 
 /** Register the host's trusted ingress transport, or null to fail closed. */
 export function registerWorkersGatewayTransport(transport: WorkersGatewayTransport | null): void {
-  registeredTransport = transport;
-}
-
-export function workersGatewayTransport(): WorkersGatewayTransport | null {
-  return registeredTransport;
+  // Even reconnecting the same transport starts a new authorization generation.
+  registration = transport ? { transport } : null;
 }
 
 /**
@@ -145,15 +142,27 @@ export function validateWorkersGatewayAccepted(
 export async function sendWorkersGatewayCreate(
   input: WorkersGatewayCreateInput,
 ): Promise<WorkersGatewayResult> {
-  const transport = registeredTransport;
-  if (!transport) return { ok: false, reason: "unsupported" };
+  const active = registration;
+  if (!active) return { ok: false, reason: "unsupported" };
+  // Keep independent copies for the wire and the receipt check. Neither the
+  // caller nor the transport may change the submitted mapping while awaiting.
+  const commandId = input.Command_Id;
+  const candidates = input.Workers.Candidates.map((candidate) => ({ ...candidate }));
   let raw: unknown;
   try {
-    raw = await transport.send(input);
+    raw = await active.transport.send({
+      ...input,
+      Command_Id: commandId,
+      Workers: {
+        ...input.Workers,
+        Candidates: candidates.map((candidate) => ({ ...candidate })),
+      },
+    });
   } catch {
     return { ok: false, reason: "rejected" };
   }
-  const mapping = validateWorkersGatewayAccepted(raw, input.Command_Id, input.Workers.Candidates);
+  if (active !== registration) return { ok: false, reason: "unavailable" };
+  const mapping = validateWorkersGatewayAccepted(raw, commandId, candidates);
   if (!mapping) return { ok: false, reason: "invalid_response" };
   return { ok: true, mapping };
 }

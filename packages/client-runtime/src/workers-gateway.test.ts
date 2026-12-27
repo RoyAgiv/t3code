@@ -128,6 +128,55 @@ describe("workers gateway send", () => {
     });
   });
 
+  it("checks the original command and candidates even if the transport changes the input", async () => {
+    const original = buildWorkersGatewayCreateInput(baseArgs)!;
+    registerWorkersGatewayTransport({
+      send: async (request) => {
+        Object.assign(request, { Command_Id: "changed" });
+        Object.assign(request.Workers.Candidates[0]!, { Host: "redirect" });
+        return {
+          Action: "create",
+          Status: "created",
+          Mutation_Performed: true,
+          Command_Id: "changed",
+          Host: "redirect",
+          Environment_Id: "env-a",
+          Project_Id: "project-a",
+          Thread_Id: "thread-2",
+        };
+      },
+    });
+    await expect(sendWorkersGatewayCreate(original)).resolves.toEqual({
+      ok: false,
+      reason: "invalid_response",
+    });
+    expect(original).toEqual(input);
+  });
+
+  it("rejects a late receipt after the same transport is re-registered", async () => {
+    const transport = {
+      send: async () => {
+        registerWorkersGatewayTransport(null);
+        registerWorkersGatewayTransport(transport);
+        return {
+          Action: "create",
+          Status: "created",
+          Mutation_Performed: true,
+          Command_Id: "command-1",
+          Host: "worker-a",
+          Environment_Id: "env-a",
+          Project_Id: "project-a",
+          Thread_Id: "thread-1",
+        };
+      },
+    };
+    registerWorkersGatewayTransport(transport);
+    await expect(sendWorkersGatewayCreate(input)).resolves.toEqual({
+      ok: false,
+      reason: "unavailable",
+    });
+  });
+
   it("validates accepted mappings strictly", () => {
     const candidates = input.Workers.Candidates;
     const receipt = {
