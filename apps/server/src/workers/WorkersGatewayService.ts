@@ -203,7 +203,7 @@ function validateReceipt(
     raw.Status !== "created" ||
     raw.Mutation_Performed !== true ||
     raw.Command_Id !== binding.issuedCommandId ||
-    (raw.Request_Id !== undefined && raw.Request_Id !== binding.issuedRequestId) ||
+    raw.Request_Id !== binding.issuedRequestId ||
     raw.Host !== bound.Host ||
     raw.Environment_Id !== bound.Environment_Id ||
     raw.Project_Id !== bound.Native_Project_Id ||
@@ -219,12 +219,27 @@ function validateReceipt(
   };
 }
 
+// Keep a private snapshot across verification. The transport may reuse its
+// response object, and the verifier must not rewrite the evidence it checks.
+function freezeEvidence(value: unknown): void {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return;
+  Object.freeze(value);
+  for (const child of Object.values(value)) freezeEvidence(child);
+}
+
 async function observe(
-  raw: unknown,
+  response: unknown,
   key: WorkersAuthorityKey,
   verifier: WorkersIssuedBindingVerifier,
   submitted?: ReadonlyArray<WorkersGatewayWireCandidate>,
 ): Promise<AuthorityObservation> {
+  let raw: unknown;
+  try {
+    raw = structuredClone(response);
+    freezeEvidence(raw);
+  } catch {
+    return { state: "unknown" };
+  }
   if (
     !isRecord(raw) ||
     raw.ownerAccountId !== key.ownerAccountId ||
@@ -233,7 +248,7 @@ async function observe(
   )
     return { state: "unknown" };
   if (raw.state === "verified_absent")
-    return raw.issuedBinding === undefined ? { state: "absent" } : { state: "unknown" };
+    return Object.keys(raw).length === 4 ? { state: "absent" } : { state: "unknown" };
   if (
     !isFingerprint(raw.intentFingerprint) ||
     (raw.state !== "pending" && raw.state !== "accepted")
@@ -244,7 +259,7 @@ async function observe(
   const intent = { ...key, intentFingerprint: raw.intentFingerprint };
   let binding: WorkersIssuedBinding | null;
   try {
-    binding = await verifier.verify(intent, raw);
+    binding = structuredClone(await verifier.verify(Object.freeze(intent), raw));
   } catch {
     return { state: "unknown" };
   }
@@ -253,6 +268,9 @@ async function observe(
     binding.ownerAccountId !== key.ownerAccountId ||
     binding.commandId !== key.commandId ||
     binding.intentFingerprint !== raw.intentFingerprint ||
+    !isNonemptyString(binding.issuedCommandId) ||
+    !isNonemptyString(binding.issuedRequestId) ||
+    !isNonemptyString(binding.issuerEpoch) ||
     !/^macs-connect-issued-v1:[A-Za-z0-9:_.%-]{1,220}$/.test(binding.issuedCommandId) ||
     !/^[A-Za-z0-9][A-Za-z0-9:_.@%-]{0,199}$/.test(binding.issuedRequestId) ||
     binding.issuedRequestId === binding.issuedCommandId ||
@@ -271,7 +289,7 @@ async function observe(
         "custodyOriginId",
         "inputSha256",
       ] as const
-    ).some((field) => claim[field] !== binding[field])
+    ).some((field) => !Object.hasOwn(claim, field) || claim[field] !== binding[field])
   )
     return { state: "unknown" };
   if (raw.state === "pending") return { state: "pending", fingerprint: raw.intentFingerprint };
@@ -368,7 +386,7 @@ export class WorkersGatewayService {
       return { status: "unavailable", commandId: key.commandId, reason: "no_eligible_workers" };
     }
     if (
-      !enrolled ||
+      !Array.isArray(enrolled) ||
       enrolled.length === 0 ||
       enrolled.length > 8 ||
       enrolled.some(
@@ -378,7 +396,8 @@ export class WorkersGatewayService {
           !isNonemptyString(candidate.environmentId) ||
           !isNonemptyString(candidate.nativeProjectId),
       ) ||
-      new Set(enrolled.map((candidate) => candidate.host)).size !== enrolled.length
+      new Set(enrolled.map((candidate) => candidate.host)).size !== enrolled.length ||
+      new Set(enrolled.map((candidate) => candidate.environmentId)).size !== enrolled.length
     )
       return { status: "unavailable", commandId: key.commandId, reason: "no_eligible_workers" };
     const candidates: WorkersGatewayWireCandidate[] = enrolled.map((candidate) => ({
@@ -403,7 +422,10 @@ export class WorkersGatewayService {
     await this.#assertCurrentOwner(session, AuthOrchestrationOperateScope, key.ownerAccountId);
     let raw: unknown;
     try {
-      raw = await this.#deps.transport.create(wire, key);
+      // The transport may allocate an issued command but must never edit
+      // the original owner intent or the candidates used for receipt checks.
+      freezeEvidence(wire);
+      raw = await this.#deps.transport.create(wire, Object.freeze(key));
     } catch {
       return { status: "uncertain", commandId: key.commandId, reason: "receipt_unknown" };
     }
@@ -416,8 +438,9 @@ export class WorkersGatewayService {
 
   async createWorkers(
     session: AuthenticatedSession,
-    input: OrchestrationV2CreateWorkersInput,
+    request: OrchestrationV2CreateWorkersInput,
   ): Promise<OrchestrationV2WorkersOutcome> {
+    const input = structuredClone(request);
     const ownerAccountId = await this.#ownerFor(session, AuthOrchestrationOperateScope);
     if (input.attachments && input.attachments.length > 0)
       return { status: "rejected", commandId: input.commandId, reason: "attachments_unsupported" };
@@ -445,8 +468,9 @@ export class WorkersGatewayService {
 
   async workerReceipt(
     session: AuthenticatedSession,
-    input: OrchestrationV2CreateWorkersInput,
+    request: OrchestrationV2CreateWorkersInput,
   ): Promise<OrchestrationV2WorkersOutcome> {
+    const input = structuredClone(request);
     const ownerAccountId = await this.#ownerFor(session, AuthOrchestrationReadScope);
     const commandId = input.commandId;
     if (input.attachments && input.attachments.length > 0)

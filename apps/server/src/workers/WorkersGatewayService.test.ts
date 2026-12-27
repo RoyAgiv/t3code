@@ -68,6 +68,7 @@ const accepted = (intent: WorkersAuthorityIntent) => ({
     Status: "created",
     Mutation_Performed: true,
     Command_Id: issuedBindingFor(intent).issuedCommandId,
+    Request_Id: issuedBindingFor(intent).issuedRequestId,
     Host: bound.Host,
     Environment_Id: bound.Environment_Id,
     Project_Id: bound.Native_Project_Id,
@@ -429,6 +430,7 @@ describe("workers gateway service", () => {
       },
       { ...witness, issuedBinding: { ...witness.issuedBinding, issuerEpoch: "stale" } },
       { ...witness, receipt: { ...witness.receipt, Command_Id: input.commandId } },
+      { ...witness, receipt: { ...witness.receipt, Request_Id: undefined } },
       { ...witness, receipt: { ...witness.receipt, Request_Id: "other-request" } },
     ]) {
       receipt.mockResolvedValue(altered);
@@ -447,6 +449,67 @@ describe("workers gateway service", () => {
       reason: "receipt_unknown",
     });
     expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry when an absence witness also contains a prior receipt", async () => {
+    const { service, create, receipt } = harness();
+    receipt.mockImplementationOnce(async (key) => ({
+      ...key,
+      state: "verified_absent",
+      historyVerified: true,
+      receipt: { Thread_Id: "prior-thread" },
+    }));
+    await expect(service.createWorkers(session(), input)).resolves.toMatchObject({
+      status: "uncertain",
+      reason: "receipt_unknown",
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original intent and mapping across asynchronous transport and verification", async () => {
+    const original = { ...input };
+    const { service, create, receipt, deps } = harness();
+    const pending = service.createWorkers(session(), original);
+    original.message = "changed after submission";
+    expect(await pending).toEqual(expectedAccepted);
+    expect(create.mock.calls[0]![0].Message).toBe(input.message);
+
+    const witness = structuredClone(accepted(create.mock.calls[0]![1]));
+    receipt.mockResolvedValue(witness);
+    deps.issuedBindingVerifier.verify.mockImplementationOnce(async (intent) => {
+      witness.boundCandidate.Host = "worker-b";
+      witness.receipt.Host = "worker-b";
+      return issuedBindingFor(intent);
+    });
+    expect(await service.workerReceipt(session(), input)).toEqual(expectedAccepted);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses missing issuer epochs even when the verifier returns the same incomplete claim", async () => {
+    const { service, create, receipt, deps } = harness();
+    await service.createWorkers(session(), input);
+    const witness = accepted(create.mock.calls[0]![1]);
+    Object.assign(witness.issuedBinding, { issuerEpoch: undefined });
+    receipt.mockResolvedValue(witness);
+    deps.issuedBindingVerifier.verify.mockResolvedValueOnce(witness.issuedBinding);
+    await expect(service.workerReceipt(session(), input)).resolves.toMatchObject({
+      status: "uncertain",
+      reason: "receipt_unknown",
+    });
+  });
+
+  it("does not let the transport rewrite the submitted worker mapping", async () => {
+    const { service } = harness(async (wire, intent) => {
+      const witness = structuredClone(accepted(intent));
+      Object.assign(wire.Workers.Candidates[0]!, { Host: "worker-b" });
+      witness.boundCandidate.Host = "worker-b";
+      witness.receipt.Host = "worker-b";
+      return witness;
+    });
+    await expect(service.createWorkers(session(), input)).resolves.toMatchObject({
+      status: "uncertain",
+      reason: "receipt_unknown",
+    });
   });
 
   it("does not adopt a created receipt outside the submitted candidate mapping", async () => {
