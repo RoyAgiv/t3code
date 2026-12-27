@@ -101,10 +101,7 @@ export function loadBalancingSendWarning(
  * Why a send waits with owner placement on: no automatic worker can take the
  * draft. The message stays unsent and the draft is kept as-is — never queued.
  */
-export function automaticWorkersSendWarning(
-  resolve: MessageResolver = mSource,
-  pending = false,
-) {
+export function automaticWorkersSendWarning(resolve: MessageResolver = mSource, pending = false) {
   if (pending) {
     return {
       title: resolve(msg("Checking automatic workers")),
@@ -119,7 +116,7 @@ export function automaticWorkersSendWarning(
     title: resolve(msg("No automatic worker is available")),
     description: resolve(
       msg(
-        "Your message was not sent and your draft is unchanged. Automatic workers are offline or cannot take this thread — choose MacBook in the composer, or try again when a worker is back.",
+        "Your message was not sent. Your draft is saved. Choose My MacBook if available, or try Workers again later.",
       ),
     ),
   };

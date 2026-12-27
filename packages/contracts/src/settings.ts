@@ -365,14 +365,8 @@ export const LoadBalancingWeights = Schema.Record(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
 );
 
-/**
- * Owner-configured two-choice placement for new threads: fresh drafts start on
- * "Automatic workers" and may be explicitly placed on the one configured
- * workstation. IDs are stable enrollment identities set by the owner in
- * settings, never baked into source. Absent means legacy generic routing.
- * Automatic placement runs only with positive evidence: a non-empty worker
- * allowlist AND a named held production identity; until both are configured
- * it defers instead of guessing.
+/** With an owner policy, new drafts default to Workers. An empty worker or
+ * hold list blocks automatic placement. Only the enrolled MacBook is manual.
  */
 export const OwnerPlacementPolicy = Schema.Struct({
   macbookEnvironmentId: EnvironmentId,

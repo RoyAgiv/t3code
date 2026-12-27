@@ -5073,7 +5073,7 @@
   "63388e6350e28590": "Checking automatic workers",
   "4e0d31e692118d74": "Your message was not sent yet. Still checking which automatic worker can take this thread.",
   "fd5b2eeaa60d8552": "No automatic worker is available",
-  "cccc9a04689dab41": "Your message was not sent and your draft is unchanged. Automatic workers are offline or cannot take this thread — choose MacBook in the composer, or try again when a worker is back.",
+  "58ebb00d512f9dbb": "Your message was not sent. Your draft is saved. Choose My MacBook if available, or try Workers again later.",
   "82421569f3db4125": "Approval declined. Your message changed, so it wasn't sent.",
   "7ffdc90d566b326e": "Your message changed, so it wasn't sent.",
   "58d838478a049933": "An approval is already being answered, so your message wasn't sent.",
