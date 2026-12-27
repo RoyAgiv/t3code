@@ -86,7 +86,11 @@ export function createOwnerWorkersServiceProofIssuer(options: {
       const payload = Buffer.from(JSON.stringify(claim), "utf8").toString("base64url");
       const signature = NodeCrypto.sign(null, Buffer.from(DOMAIN + payload, "utf8"), trust.privateKey)
         .toString("base64url");
-      const again = await options.identityVerifier.verify(session), current = await options.readSigningTrust();
+      // Observe the current signing trust first. The real authoritative
+      // CloudLink owner verification must be the last asynchronous read:
+      // a device or link may revoke during the trust observation.
+      const current = await options.readSigningTrust();
+      const again = await options.identityVerifier.verify(session);
       const finished = Math.floor(currentTime() / 1000);
       if (again !== owner || !validTrust(current) || current.issuer !== claim.issuer ||
         current.issuerEpoch !== claim.issuerEpoch || current.custodyEpoch !== claim.custodyEpoch ||

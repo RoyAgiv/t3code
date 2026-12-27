@@ -87,6 +87,23 @@ describe("dedicated owner Workers service proof issuer", () => {
     expect(await denied(session, "createWorkers", bytes)).toBeNull();
   });
 
+  it("denies a device or link revoked during the final signing trust observation", async () => {
+    const f = fixture();
+    let trustReads = 0;
+    let revoked = false;
+    const issue = createOwnerWorkersServiceProofIssuer({
+      identityVerifier: { verify: async () => revoked ? null : owner },
+      readSigningTrust: async () => {
+        trustReads++;
+        if (trustReads === 2) revoked = true;
+        return f.trust;
+      },
+      now: () => now,
+    });
+    expect(await issue(session, "createWorkers", bytes)).toBeNull();
+    expect(trustReads).toBe(2);
+  });
+
   it("denies identity, signing epoch or body drift after mint attempt", async () => {
     const f = fixture();
     for (const failure of ["owner", "epoch", "body"]) {
