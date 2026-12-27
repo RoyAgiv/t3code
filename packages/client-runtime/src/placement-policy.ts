@@ -12,24 +12,18 @@ export interface PlacementEnvironmentCandidate {
 }
 
 /**
- * Whether automatic placement has authoritative evidence to run at all. The
- * environment descriptor carries no production role, so the owner policy must
- * positively name admitted workers AND held production identities by stable
- * enrollment ID. Until both are present, automatic placement defers — it
- * never guesses a worker, and never treats an empty allowlist as "all linux".
+ * The descriptor lacks a production role. Owner policy must name both admitted
+ * workers and held production identities by stable enrollment ID or defer.
+ * Never guess a worker or treat an empty allowlist as all Linux.
  */
 export function hasAuthoritativePlacementPolicy(policy: OwnerPlacementPolicy): boolean {
   return policy.workerEnvironmentIds.length > 0 && policy.heldEnvironmentIds.length > 0;
 }
 
 /**
- * Whether this machine may receive a fresh draft under Automatic workers:
- * positively classified linux, positively admitted in the owner allowlist,
- * and never a held production identity — held wins even when the same ID is
- * allowlisted — nor the configured workstation. Unknown, missing, or stale
- * classification is not admission. Connection, provider, project, measured
- * resources, and link eligibility stay with the caller; this client-side
- * admission is not fleet-wide enforcement (backend reservations are separate).
+ * Fresh drafts require confirmed Linux and an admitted ID; held production
+ * and the configured workstation always exclude. Unknown, missing or stale is not admission.
+ * Caller checks connection/provider/project/measured resources/link; backend owns reservations.
  */
 export function isAutomaticWorkerEnvironment(
   candidate: PlacementEnvironmentCandidate,

@@ -68,14 +68,10 @@ type Operation =
   | "workerReceipt";
 
 /**
- * Use ONLY the current CloudLink verifier from
- * createCloudLinkWorkersIdentityVerifier, which rechecks the authenticated
- * DPoP session and pinned issuer/link/device epoch. Neither ownerScope nor
- * signer trust may be supplied by the calling request. Private signing trust
- * is a separately approved dedicated recipient key pair and custody epoch;
- * never use the relay, environment, upstream MCP or local HMAC credentials.
- * No configured provider means no proof. Signing is identity evidence, not
- * an owner grant or proof of complete canonical history.
+ * Only createCloudLinkWorkersIdentityVerifier rechecks current DPoP and pinned issuer/link/device epoch.
+ * Trust is a separately approved recipient key pair/custody epoch; never caller-supplied scope or trust.
+ * Never reuse relay, environment, upstream MCP or local HMAC credentials; no provider means no proof.
+ * Signing is identity evidence, not an owner grant or complete canonical history proof.
  */
 export function createOwnerWorkersServiceProofIssuer(
   options: {
