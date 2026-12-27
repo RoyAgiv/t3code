@@ -18,7 +18,7 @@ import * as Layer from "effect/Layer";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
-import { targetRequired, threadNotFound } from "./threadAccess.ts";
+import { assertOrdinaryClientRequestId, targetRequired, threadNotFound } from "./threadAccess.ts";
 
 export class ThreadMetadataMcpService extends Context.Service<
   ThreadMetadataMcpService,
@@ -119,6 +119,7 @@ const make = Effect.gen(function* () {
     scope: McpInvocationScope,
     input: ThreadMetadataMcpUpdateInput,
   ) {
+    yield* assertOrdinaryClientRequestId(input.clientRequestId);
     if (!scope.capabilities.has("orchestration")) {
       return yield* failure(
         "capability_denied",

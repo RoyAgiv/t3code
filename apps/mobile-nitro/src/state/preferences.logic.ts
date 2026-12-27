@@ -13,7 +13,11 @@ import { readSearchQueryHistory } from "@t3tools/client-runtime/search-query-his
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { IssueInvolvement, IssueListSort, IssueListState } from "@t3tools/contracts/issue";
 import { PullRequestMergeMethod } from "@t3tools/contracts/pullRequest";
-import { SidebarProjectGroupingMode, ToolCallVisibility } from "@t3tools/contracts/settings";
+import {
+  OwnerPlacementPolicy,
+  SidebarProjectGroupingMode,
+  ToolCallVisibility,
+} from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { MOBILE_THEME_IDS, type MobileThemeId } from "@t3tools/shared/mobileTheme";
@@ -270,6 +274,7 @@ const Preferences = Schema.Struct({
   labsWarningAccepted: Schema.Boolean,
   useLastProjectForNewThreads: Schema.Boolean,
   lastThreadProject: Schema.NullOr(ThreadProjectRef),
+  ownerPlacementPolicy: Schema.NullOr(OwnerPlacementPolicy),
   navigationTabOrder: Schema.Array(NavigationTabSchema),
   hiddenNavigationTabs: Schema.Array(NavigationTabSchema),
   threadSwipes: ThreadSwipePreferences,
@@ -343,6 +348,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   labsWarningAccepted: false,
   useLastProjectForNewThreads: true,
   lastThreadProject: null,
+  ownerPlacementPolicy: null,
   navigationTabOrder: [],
   hiddenNavigationTabs: [],
   threadSwipes: DEFAULT_THREAD_SWIPES,
@@ -538,6 +544,11 @@ export function decodePreferences(raw: string | undefined): Preferences {
       ThreadProjectRef,
       record.lastThreadProject,
       DEFAULT_PREFERENCES.lastThreadProject,
+    ),
+    ownerPlacementPolicy: nullableFieldOr(
+      OwnerPlacementPolicy,
+      record.ownerPlacementPolicy,
+      DEFAULT_PREFERENCES.ownerPlacementPolicy,
     ),
     navigationTabOrder: decodeNavigationTabs(record.navigationTabOrder),
     hiddenNavigationTabs: decodeNavigationTabs(record.hiddenNavigationTabs),

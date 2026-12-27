@@ -580,10 +580,15 @@ export class EnvironmentAuth extends Context.Service<
     readonly issueConnectCredential: (input: {
       readonly proofKeyThumbprint: string;
       readonly requireApproval: boolean;
+      readonly cloudOwnerProvenance?: string;
     }) => Effect.Effect<
       { readonly credential: string; readonly expiresAt: DateTime.Utc },
       ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
     >;
+    /** Server-internal: current active session + approved key, no caller identity claim. */
+    readonly readCloudConnectOwnerProvenance?: (
+      session: AuthenticatedSession,
+    ) => Effect.Effect<string | null>;
     readonly approveConnectDevice: (
       pairingLinkId: string,
     ) => Effect.Effect<boolean, ServerAuthInternalError>;
@@ -1098,7 +1103,7 @@ export const make = Effect.gen(function* () {
 
   type ResolvedBootstrapGrant = Pick<
     PairingGrantStore.BootstrapGrant,
-    "scopes" | "subject" | "label"
+    "scopes" | "subject" | "label" | "proofKeyThumbprint" | "cloudOwnerProvenance"
   > & {
     readonly method: PairingGrantStore.BootstrapGrant["method"] | "reusable-dev-token";
   };
@@ -1233,6 +1238,12 @@ export const make = Effect.gen(function* () {
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
                   subject: grant.subject,
                   scopes: grantedScopes,
+                  ...(grant.subject === CLOUD_CONNECT_SUBJECT &&
+                  grant.proofKeyThumbprint === input?.proofKeyThumbprint &&
+                  input?.proofKeyThumbprint &&
+                  grant.cloudOwnerProvenance
+                    ? { cloudOwnerProvenance: grant.cloudOwnerProvenance }
+                    : {}),
                   ...(input?.proofKeyThumbprint
                     ? {
                         proofKeyThumbprint: input.proofKeyThumbprint,
@@ -1275,7 +1286,10 @@ export const make = Effect.gen(function* () {
   });
 
   const issuePairingLink = Effect.fn("EnvironmentAuth.issuePairingLink")(
-    function* (input: Parameters<EnvironmentAuth["Service"]["createPairingLink"]>[0]) {
+    function* (
+      input: Parameters<EnvironmentAuth["Service"]["createPairingLink"]>[0],
+      cloudOwnerProvenance?: string,
+    ) {
       const createdAt = yield* DateTime.now;
       const issued = yield* bootstrapCredentials.issueOneTimeToken({
         scopes: input?.scopes ?? AuthStandardClientScopes,
@@ -1286,6 +1300,7 @@ export const make = Effect.gen(function* () {
         ...(input?.purpose ? { purpose: input.purpose } : {}),
         ...(input?.mcpApproval ? { mcpApproval: input.mcpApproval } : {}),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
+        ...(cloudOwnerProvenance ? { cloudOwnerProvenance } : {}),
       });
       return {
         id: issued.id,
@@ -1302,6 +1317,7 @@ export const make = Effect.gen(function* () {
 
   const createPairingLinkLocked = Effect.fnUntraced(function* (
     input: Parameters<EnvironmentAuth["Service"]["createPairingLink"]>[0],
+    cloudOwnerProvenance?: string,
   ) {
     // The startup link is for a browser on this machine; every other link lets a device pair.
     if (input?.purpose !== "startup" && !ManagedLimits.allowsRemoteClients(managedPolicy)) {
@@ -1310,7 +1326,7 @@ export const make = Effect.gen(function* () {
         "so this server cannot create pairing links",
       );
     }
-    return yield* issuePairingLink(input);
+    return yield* issuePairingLink(input, cloudOwnerProvenance);
   });
 
   const createPairingLink: EnvironmentAuth["Service"]["createPairingLink"] = Effect.fn(
@@ -1359,15 +1375,18 @@ export const make = Effect.gen(function* () {
 
   const issueConnectCredential: EnvironmentAuth["Service"]["issueConnectCredential"] = Effect.fn(
     "EnvironmentAuth.issueConnectCredential",
-  )(function* ({ proofKeyThumbprint, requireApproval }) {
-    return yield* issueConnectCredentialLocked({ proofKeyThumbprint, requireApproval }).pipe(
-      connectTrustLock.withPermits(1),
-    );
+  )(function* ({ proofKeyThumbprint, requireApproval, cloudOwnerProvenance }) {
+    return yield* issueConnectCredentialLocked({
+      proofKeyThumbprint,
+      requireApproval,
+      ...(cloudOwnerProvenance === undefined ? {} : { cloudOwnerProvenance }),
+    }).pipe(connectTrustLock.withPermits(1));
   });
   // Untraced: the issueConnectCredential span above already covers it.
   const issueConnectCredentialLocked = Effect.fnUntraced(function* ({
     proofKeyThumbprint,
     requireApproval,
+    cloudOwnerProvenance,
   }: Parameters<EnvironmentAuth["Service"]["issueConnectCredential"]>[0]) {
     const mustWait =
       requireApproval &&
@@ -1382,17 +1401,42 @@ export const make = Effect.gen(function* () {
         return { credential: pending.value.credential, expiresAt: pending.value.expiresAt };
       }
     }
-    const issued = yield* createPairingLinkLocked({
-      scopes: AuthStandardClientScopes,
-      subject: CLOUD_CONNECT_SUBJECT,
-      // Long enough for someone to notice the request and approve it.
-      ttl: mustWait ? Duration.minutes(10) : Duration.minutes(2),
-      label: "T3 Connect",
-      proofKeyThumbprint,
-      ...(mustWait ? { requiresConnectApproval: true } : {}),
-    });
+    const issued = yield* createPairingLinkLocked(
+      {
+        scopes: AuthStandardClientScopes,
+        subject: CLOUD_CONNECT_SUBJECT,
+        // Long enough for someone to notice the request and approve it.
+        ttl: mustWait ? Duration.minutes(10) : Duration.minutes(2),
+        label: "T3 Connect",
+        proofKeyThumbprint,
+        ...(mustWait ? { requiresConnectApproval: true } : {}),
+      },
+      cloudOwnerProvenance,
+    );
     return { credential: issued.credential, expiresAt: issued.expiresAt };
   });
+
+  const readCloudConnectOwnerProvenance: NonNullable<
+    EnvironmentAuth["Service"]["readCloudConnectOwnerProvenance"]
+  > = Effect.fn("EnvironmentAuth.readCloudConnectOwnerProvenance")(
+    function* (session) {
+      if (
+        session.subject !== CLOUD_CONNECT_SUBJECT ||
+        session.method !== "dpop-access-token" ||
+        !session.proofKeyThumbprint
+      )
+        return null;
+      if (!(yield* bootstrapCredentials.isConnectDeviceTrusted(session.proofKeyThumbprint)))
+        return null;
+      if (!sessions.readCloudConnectOwnerProvenance) return null;
+      return yield* sessions.readCloudConnectOwnerProvenance(
+        session.sessionId,
+        session.proofKeyThumbprint,
+      );
+    },
+    Effect.orElseSucceed(() => null),
+    connectTrustLock.withPermits(1),
+  );
 
   const approveConnectDevice: EnvironmentAuth["Service"]["approveConnectDevice"] = (
     pairingLinkId,
@@ -1847,6 +1891,7 @@ export const make = Effect.gen(function* () {
     renewAccessToken,
     createPairingLink,
     issueConnectCredential,
+    readCloudConnectOwnerProvenance,
     approveConnectDevice,
     connectRequestsShowingCode,
     listConnectDevices,

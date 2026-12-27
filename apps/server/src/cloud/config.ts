@@ -21,6 +21,7 @@ export const PUBLISH_AGENT_ACTIVITY_SECRET = "cloud-publish-agent-activity";
 export const AGENT_ACTIVITY_PENDING_REMOVALS_SECRET = "cloud-agent-activity-pending-removals";
 export const HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET = "cloud-hold-webhooks-while-offline";
 export const CLOUD_LINK_REVOKED = "cloud-link-revoked";
+export const CLOUD_CONNECT_OWNER_LINK_EPOCH = "cloud-connect-owner-link-epoch-v1";
 export const CLOUD_HOST_REQUEST_SECRET = "cloud-host-request";
 
 export const encodeEndpointRuntimeConfigJson = Schema.encodeEffect(

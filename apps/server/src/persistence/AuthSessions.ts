@@ -42,6 +42,7 @@ export const AuthSessionRecord = Schema.Struct({
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   proofKeyThumbprint: Schema.NullOr(Schema.String),
+  cloudOwnerProvenance: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type AuthSessionRecord = typeof AuthSessionRecord.Type;
 
@@ -54,6 +55,7 @@ export const CreateAuthSessionInput = Schema.Struct({
   issuedAt: Schema.DateTimeUtcFromString,
   expiresAt: Schema.DateTimeUtcFromString,
   proofKeyThumbprint: Schema.optionalKey(Schema.String),
+  cloudOwnerProvenance: Schema.optionalKey(Schema.String),
 });
 export type CreateAuthSessionInput = typeof CreateAuthSessionInput.Type;
 
@@ -165,6 +167,7 @@ const AuthSessionDbRow = Schema.Struct({
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   proofKeyThumbprint: Schema.NullOr(Schema.String),
+  cloudOwnerProvenance: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
 const AuthSessionRawDbRow = Schema.Struct({
@@ -183,6 +186,7 @@ const AuthSessionRawDbRow = Schema.Struct({
   lastConnectedAt: Schema.Unknown,
   revokedAt: Schema.Unknown,
   proofKeyThumbprint: Schema.Unknown,
+  cloudOwnerProvenance: Schema.Unknown,
 });
 
 const decodeAuthSessionDbRow = Schema.decodeUnknownEffect(AuthSessionDbRow);
@@ -206,6 +210,7 @@ function toAuthSessionRecord(row: typeof AuthSessionDbRow.Type): AuthSessionReco
     lastConnectedAt: row.lastConnectedAt,
     revokedAt: row.revokedAt,
     proofKeyThumbprint: row.proofKeyThumbprint,
+    ...(row.cloudOwnerProvenance == null ? {} : { cloudOwnerProvenance: row.cloudOwnerProvenance }),
   };
 }
 
@@ -247,7 +252,8 @@ export const make = Effect.gen(function* () {
           issued_at,
           expires_at,
           revoked_at,
-          proof_key_thumbprint
+          proof_key_thumbprint,
+          cloud_owner_provenance
         )
         VALUES (
           ${input.sessionId},
@@ -263,7 +269,8 @@ export const make = Effect.gen(function* () {
           ${input.issuedAt},
           ${input.expiresAt},
           NULL,
-          ${input.proofKeyThumbprint ?? null}
+          ${input.proofKeyThumbprint ?? null},
+          ${input.cloudOwnerProvenance ?? null}
         )
         ${ignoreExisting ? sql`ON CONFLICT(session_id) DO NOTHING` : sql``}
       `,
@@ -291,7 +298,8 @@ export const make = Effect.gen(function* () {
           expires_at AS "expiresAt",
           last_connected_at AS "lastConnectedAt",
           revoked_at AS "revokedAt",
-          proof_key_thumbprint AS "proofKeyThumbprint"
+          proof_key_thumbprint AS "proofKeyThumbprint",
+          cloud_owner_provenance AS "cloudOwnerProvenance"
         FROM auth_sessions
         WHERE session_id = ${sessionId}
       `,
@@ -336,7 +344,8 @@ export const make = Effect.gen(function* () {
           expires_at AS "expiresAt",
           last_connected_at AS "lastConnectedAt",
           revoked_at AS "revokedAt",
-          proof_key_thumbprint AS "proofKeyThumbprint"
+          proof_key_thumbprint AS "proofKeyThumbprint",
+          cloud_owner_provenance AS "cloudOwnerProvenance"
         FROM auth_sessions
         WHERE revoked_at IS NULL
           AND (expires_at > ${now} OR ${sql.in("session_id", connectedSessionIds)})

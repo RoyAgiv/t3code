@@ -22,10 +22,12 @@ const photo = {
   thumbnailPath: "",
 };
 
+const marker = vi.hoisted(() => ({ value: undefined as string | undefined }));
 vi.mock("../platform/native.ts", () => ({
   randomUUID: () => "thread",
   t3Platform: () => ({
-    readCacheFile: async () => {
+    readCacheFile: async (name: string) => {
+      if (name.startsWith("owner-placement-draft-v1-")) return marker.value;
       const draft = appAtomRegistry.get(newChatDraftAtom);
       const newChat = { ...draft, threadId: "unsent", baseBranch: "release" };
       return JSON.stringify({
@@ -236,4 +238,19 @@ it("holds an incoming share until the sent draft is reset, and releases it when 
   const failing = sendNewChat(sent.threadId, () => Promise.reject(new Error("disk full")));
   await newChatSent(sent.threadId);
   await expect(failing).rejects.toThrow("disk full");
+});
+
+it("holds protected and unreadable draft modes when the owner profile disappears", async () => {
+  try {
+    for (const value of ["workers", "macbook", "malformed"]) {
+      marker.value = value;
+      expect((await send()).failure).not.toBeNull();
+    }
+    marker.value = undefined;
+    updateNewChat({ ownerPlacement: "workers" });
+    expect((await send()).failure).not.toBeNull();
+    expect(enqueueNewChat).not.toHaveBeenCalled();
+  } finally {
+    marker.value = undefined;
+  }
 });

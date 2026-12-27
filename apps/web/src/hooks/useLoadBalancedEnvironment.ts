@@ -1,5 +1,9 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { chooseLoadBalancedEnvironment } from "@t3tools/client-runtime/load-balancing";
+import {
+  workersCapacityUnits,
+  type WorkersReservationLedger,
+} from "@t3tools/client-runtime/workers-placement";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
@@ -41,11 +45,36 @@ const hostResourcesAtom = Atom.family((environmentIdsKey: string) =>
   }),
 );
 
+export interface WorkersRouting {
+  readonly ledger: WorkersReservationLedger;
+  readonly commandId: string | null;
+}
+
 /** Only mounted for unresolved automatic drafts, so idle clients do not poll hosts. */
 export function useLoadBalancedEnvironment(
   environmentIds: readonly EnvironmentId[],
   weights: Readonly<Record<string, number>>,
+  workersRouting?: WorkersRouting,
 ) {
+  // Workers routing admits only hosts whose measured capacity remains after
+  // active reservations; the command's own bound host always stays eligible.
+  const hasWorkersCapacity = (
+    environmentId: EnvironmentId,
+    resources: Parameters<typeof workersCapacityUnits>[0],
+    receivedAt: number,
+    now: number,
+  ) => {
+    if (!workersRouting) return true;
+    if (
+      workersRouting.commandId !== null &&
+      workersRouting.ledger.boundEnvironmentId(workersRouting.commandId) === environmentId
+    )
+      return true;
+    return (
+      workersCapacityUnits(resources, receivedAt, now) >
+      workersRouting.ledger.reservedCount(environmentId)
+    );
+  };
   const registry = useContext(RegistryContext);
   const refresh = (ids: readonly EnvironmentId[]) => {
     for (const environmentId of ids) {
@@ -70,15 +99,30 @@ export function useLoadBalancedEnvironment(
         };
       }),
     );
-    return chooseLoadBalancedEnvironment(candidates, Date.now()) as EnvironmentId | null;
+    const now = Date.now();
+    return chooseLoadBalancedEnvironment(
+      candidates.filter((candidate) =>
+        hasWorkersCapacity(candidate.environmentId, candidate.resources, candidate.receivedAt, now),
+      ),
+      now,
+    ) as EnvironmentId | null;
   };
   const { evaluatedAt, resources } = useAtomValue(hostResourcesAtom(environmentIds.join("\n")));
   const pending = resources.some((resource) => resource.pending);
   const environmentId = chooseLoadBalancedEnvironment(
-    resources.map((resource) => ({
-      ...resource,
-      weight: weights[resource.environmentId] ?? 50,
-    })),
+    resources
+      .filter((resource) =>
+        hasWorkersCapacity(
+          resource.environmentId,
+          resource.resources,
+          resource.receivedAt,
+          evaluatedAt,
+        ),
+      )
+      .map((resource) => ({
+        ...resource,
+        weight: weights[resource.environmentId] ?? 50,
+      })),
     evaluatedAt,
   ) as EnvironmentId | null;
   return {

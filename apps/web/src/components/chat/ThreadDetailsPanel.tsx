@@ -83,6 +83,8 @@ interface ThreadDetailsPanelProps extends Pick<
   machineLocked?: boolean;
   availableEnvironments: readonly EnvironmentOption[];
   autoEnvironmentLabel?: string | undefined;
+  autoEnvironmentItemLabel?: string | undefined;
+  environmentOptionsOverride?: readonly EnvironmentOption[] | undefined;
   onAutoEnvironment?: (() => void) | undefined;
   onEnvironmentChange?: (environmentId: EnvironmentId) => void;
   onEnvModeChange: (mode: EnvMode) => void;
@@ -225,6 +227,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           availableEnvironments: props.availableEnvironments,
           ...(props.onEnvironmentChange ? { onEnvironmentChange: props.onEnvironmentChange } : {}),
           autoEnvironmentLabel: props.autoEnvironmentLabel,
+          autoEnvironmentItemLabel: props.autoEnvironmentItemLabel,
+          environmentOptionsOverride: props.environmentOptionsOverride,
           onAutoEnvironment: props.onAutoEnvironment,
           ...branchToolbarProps,
           // Workspace modes follow the composer's rule, not this folder's own status.

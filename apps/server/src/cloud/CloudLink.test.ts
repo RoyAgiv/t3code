@@ -5,6 +5,7 @@ import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import { RELAY_MINT_REQUEST_TYP, signRelayJwt } from "@t3tools/shared/relayJwt";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -19,6 +20,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import * as EnvironmentKeys from "./environmentKeys.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { makeDpopKey } from "../auth/dpop.testkit.ts";
+import * as CliState from "./CliState.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -133,6 +136,7 @@ const withService = <A, E>(
   },
   body: (input: {
     readonly link: CloudLink.CloudLink["Service"];
+    readonly serverAuth: EnvironmentAuth.EnvironmentAuth["Service"];
     readonly secrets: ServerSecretStore.ServerSecretStore["Service"];
     readonly listSecretNames: () => Effect.Effect<ReadonlyArray<string>>;
     readonly relayCalls: Array<boolean>;
@@ -251,6 +255,7 @@ const withService = <A, E>(
     );
     return yield* Effect.gen(function* () {
       const link = yield* CloudLink.CloudLink;
+      const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
       const secrets = yield* ServerSecretStore.ServerSecretStore;
       const fs = yield* FileSystem.FileSystem;
       const config = yield* ServerConfig.ServerConfig;
@@ -261,6 +266,7 @@ const withService = <A, E>(
         );
       return yield* body({
         link,
+        serverAuth,
         secrets,
         listSecretNames,
         relayCalls,
@@ -341,6 +347,116 @@ it.effect("mints a T3 Connect credential under the host's device approval settin
       assert.match(markers[1]!, /^cloud-mint-nonce-[0-9a-f]{64}$/);
     }),
   ),
+);
+
+it.effect("carries private owner provenance only from an actually verified signed relay mint", () =>
+  withService({}, ({ link, connectCredentialRequests }) =>
+    Effect.gen(function* () {
+      const jkt = "A".repeat(43);
+      const proof = yield* signRelayJwt({
+        privateKey: cloudMintKeys.privateKey,
+        typ: RELAY_MINT_REQUEST_TYP,
+        payload: {
+          iss: "https://relay.test",
+          aud: "t3-env:environment-1",
+          sub: "cloud-user-1",
+          jti: "owner-mint-jti-1",
+          iat: 0,
+          exp: 60,
+          environmentId: "environment-1",
+          clientProofKeyThumbprint: jkt,
+          cnf: { jkt },
+          nonce: "owner-mint-nonce-1",
+          scope: ["environment:connect"],
+        },
+      }).pipe(Effect.provide(NodePlatformCrypto.layerSignature));
+      yield* link.mintCredential({ proof });
+      assert.lengthOf(connectCredentialRequests, 1);
+      const captured = connectCredentialRequests[0]!;
+      assert.equal(captured.proofKeyThumbprint, jkt);
+      assert.isString(captured.cloudOwnerProvenance);
+      const p = JSON.parse(captured.cloudOwnerProvenance!);
+      assert.match(p.ownerScope, /^t3-cloud-owner-v1:[a-f0-9]{64}$/);
+      assert.equal(p.environmentId, "environment-1");
+      assert.equal(p.proofKeyThumbprint, jkt);
+      assert.notInclude(captured.cloudOwnerProvenance!, "cloud-user-1");
+    }),
+  ),
+);
+
+it.effect(
+  "revalidates a minted DPoP owner against current link epoch, including CLI clear and same-account relink",
+  () =>
+    withService({}, ({ link, serverAuth, secrets }) =>
+      Effect.gen(function* () {
+        const key = makeDpopKey();
+        const mint = (n: number) =>
+          Effect.gen(function* () {
+            const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1000);
+            const proof = yield* signRelayJwt({
+              privateKey: cloudMintKeys.privateKey,
+              typ: RELAY_MINT_REQUEST_TYP,
+              payload: {
+                iss: "https://relay.test",
+                aud: "t3-env:environment-1",
+                sub: "cloud-user-1",
+                jti: "owner-lifecycle-jti-" + n,
+                iat,
+                exp: iat + 60,
+                environmentId: "environment-1",
+                clientProofKeyThumbprint: key.thumbprint,
+                cnf: { jkt: key.thumbprint },
+                nonce: "owner-lifecycle-nonce-" + n,
+                scope: ["environment:connect"],
+              },
+            }).pipe(Effect.provide(NodePlatformCrypto.layerSignature));
+            const grant = yield* link.mintCredential({ proof });
+            const token = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+              grant.credential,
+              undefined,
+              { deviceType: "desktop" },
+              { proofKeyThumbprint: key.thumbprint },
+            );
+            return yield* serverAuth.authenticateHttpRequest({
+              method: "GET",
+              url: "/api/auth/session",
+              cookies: {},
+              headers: {
+                host: "192.168.1.50:3773",
+                authorization: `DPoP ${token.access_token}`,
+                dpop: key.sign({
+                  method: "GET",
+                  url: "http://192.168.1.50:3773/api/auth/session",
+                  token: token.access_token,
+                  iat,
+                }),
+              },
+            } as never);
+          });
+        const resolve = link.resolveConnectOwnerScope!;
+        const former = yield* mint(1);
+        const scope = yield* resolve(former);
+        assert.match(scope!, /^t3-cloud-owner-v1:[a-f0-9]{64}$/);
+        yield* link.unlink();
+        assert.isNull(yield* resolve(former));
+        yield* link.applyRelayConfig({
+          relayUrl: "https://relay.test",
+          cloudUserId: "cloud-user-1",
+          environmentCredential: "synthetic-new-credential",
+          cloudMintPublicKey: cloudMintKeys.publicKey,
+          endpointRuntime: null,
+        });
+        assert.isNull(yield* resolve(former));
+        const fresh = yield* mint(2);
+        assert.equal(yield* resolve(fresh), scope);
+        // Same durable cleanup used by the external CLI, under the cross-process lock.
+        yield* CliState.clearPersistedCloudLink.pipe(
+          Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
+        );
+        assert.isNull(yield* resolve(fresh));
+        assert.isNull(yield* resolve(former));
+      }),
+    ),
 );
 
 it.effect("unlinks on startup and refuses to link when the policy turns Connect off", () =>

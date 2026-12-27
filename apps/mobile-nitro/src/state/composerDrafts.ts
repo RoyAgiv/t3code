@@ -41,6 +41,7 @@ const DRAFTS_FILE = "composer-drafts.json";
 const SAVE_DELAY_MS = 300;
 
 const NewChat = Schema.Struct({
+  ownerPlacement: Schema.optionalKey(Schema.Literals(["workers", "macbook"])),
   threadId: ThreadId,
   environmentId: EnvironmentId,
   projectId: ProjectId,

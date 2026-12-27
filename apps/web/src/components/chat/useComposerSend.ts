@@ -79,6 +79,12 @@ import { newMessageId, newThreadId } from "~/lib/utils";
 import { planAdvanceToNextThread } from "../../advanceToNextThread";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
+import {
+  isCurrentOwnerWorkersReceipt,
+  ownerWorkersLocalCanStart,
+  submitOwnerWorkers,
+} from "@t3tools/client-runtime/owner-workers-client";
+import { webOwnerWorkersMarker } from "../../lib/ownerWorkersMarker";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import {
   beginBackgroundDraftSubmissionByRef,
@@ -118,11 +124,13 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { environmentPresentations } from "../../state/presentation";
 import {
   approvalRedirectNotice,
+  automaticWorkersSendWarning,
   composerDraftContentChanged,
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
 } from "./composerSend.logic";
+import type { OwnerPlacementPolicy } from "@t3tools/contracts/settings";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
 import {
@@ -289,6 +297,7 @@ interface ComposerSendInput {
   readonly openUsageLimits: UsageLimitsPanel["open"];
   readonly clearUsageLimitsFor: UsageLimitsPanel["clearFor"];
   readonly needsLoadBalancing: boolean;
+  readonly ownerPlacementPolicy: OwnerPlacementPolicy | null;
   readonly loadBalancing: DraftEnvironmentRouting["loadBalancing"];
   readonly refreshBeforeSend: DraftEnvironmentRouting["refreshBeforeSend"];
   readonly readPendingEnvironmentChange: DraftEnvironmentRouting["readPendingEnvironmentChange"];
@@ -390,6 +399,7 @@ export function useComposerSend(input: ComposerSendInput) {
     openUsageLimits,
     clearUsageLimitsFor,
     needsLoadBalancing,
+    ownerPlacementPolicy,
     loadBalancing,
     refreshBeforeSend,
     readPendingEnvironmentChange,
@@ -490,6 +500,153 @@ export function useComposerSend(input: ComposerSendInput) {
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     let promptAtSend = detachedOverride ? detachedOverride.prompt : promptRef.current;
+    if (
+      !ownerPlacementPolicy &&
+      isLocalDraftThread &&
+      draftId &&
+      (await webOwnerWorkersMarker.read(draftId)) !== "absent"
+    ) {
+      toastManager.add({
+        type: "warning",
+        title: m(msg("Automatic workers unavailable")),
+        description: m(msg("Resolve the original Workers draft before changing placement.")),
+      });
+      return;
+    }
+    // This common entrypoint also receives detached dictation and annotation
+    // sends. Those bypass refreshBeforeSend: never let an owner Workers draft
+    // reach the ordinary startComposerTurn path, even when pinned/worktree.
+    if (ownerPlacementPolicy && isLocalDraftThread && draftId) {
+      const current = useComposerDraftStore.getState().getDraftSession(draftId);
+      if (!current || current.promotedTo || !clientSettingsHydrated || sendInFlightRef.current)
+        return;
+      if (current.environmentSelection === "manual") {
+        // The explicit local option must not become a retry of a possibly
+        // accepted Workers command. Check the real local destination first,
+        // then reserve this draft's local mode in the owner-global journal.
+        sendInFlightRef.current = true;
+        let localAllowed = false;
+        try {
+          const eligible = refreshBeforeSend(isGitRepo);
+          localAllowed =
+            eligible !== null &&
+            (await eligible) === true &&
+            (await ownerWorkersLocalCanStart(draftId, webOwnerWorkersMarker));
+        } catch {
+          localAllowed = false;
+        }
+        sendInFlightRef.current = false;
+        const latest = useComposerDraftStore.getState().getDraftSession(draftId);
+        if (
+          !localAllowed ||
+          !latest ||
+          latest.promotedTo ||
+          latest.environmentSelection !== "manual" ||
+          latest.environmentId !== current.environmentId ||
+          latest.projectId !== current.projectId
+        ) {
+          toastManager.add({
+            type: "warning",
+            title: m(msg("MacBook unavailable")),
+            description: m(msg("The draft is unchanged. Resolve the Workers command first.")),
+          });
+          return;
+        }
+      } else {
+        const context = detachedOverride
+          ? detachedOverride.sendContext
+          : composerRef.current?.getSendContext();
+        if (!activeProject || !context || !promptAtSend.trim()) return;
+        const finishWatching = watchComposerSendEdits(composerDraftTarget);
+        sendInFlightRef.current = true;
+        let result: Awaited<ReturnType<typeof submitOwnerWorkers>>;
+        try {
+          result = await submitOwnerWorkers(
+            {
+              draftId,
+              environmentId: current.environmentId,
+              projectId: current.projectId,
+              title: promptAtSend.trim().split("\n")[0]!.slice(0, 200),
+              message: promptAtSend.trim(),
+              modelSelection: context.selectedModelSelection,
+              workerEnvironmentIds: ownerPlacementPolicy.workerEnvironmentIds,
+              heldEnvironmentIds: ownerPlacementPolicy.heldEnvironmentIds,
+              macbookEnvironmentId: ownerPlacementPolicy.macbookEnvironmentId,
+              unsupportedContext: Boolean(
+                directAnnotation ||
+                activeProjectIsScratch ||
+                draftHasNonPromptContent(composerDraftTarget) ||
+                context.multipleModelSelections !== null ||
+                current.worktreePath ||
+                current.checkoutPullRequest ||
+                current.group ||
+                current.envMode !== "local" ||
+                current.branch,
+              ),
+            },
+            webOwnerWorkersMarker,
+          );
+        } catch {
+          result = { status: "blocked", reason: "receipt_unknown" };
+        }
+        sendInFlightRef.current = false;
+        const unchanged =
+          finishWatching() === "ready" && currentRouteThreadKeyRef.current === routeThreadKey;
+        if (result.status !== "accepted" || !isCurrentOwnerWorkersReceipt(result.receipt)) {
+          const reason = result.status === "blocked" ? result.reason : "receipt_unknown";
+          toastManager.add({
+            type: "warning",
+            title: m(msg("Workers")),
+            description:
+              reason === "pending"
+                ? m(msg("Your request is pending. Check this draft again for its thread."))
+                : reason === "attachments_or_context_unsupported"
+                  ? m(
+                      msg(
+                        "Send plain text from an existing checkout to use Workers. Your draft is saved.",
+                      ),
+                    )
+                  : m(
+                      msg(
+                        "No thread was confirmed. Retry this same draft to check the original request.",
+                      ),
+                    ),
+          });
+          return;
+        }
+        const target = scopeThreadRef(result.receipt.environmentId, result.receipt.threadId);
+        if (unchanged) {
+          useComposerDraftStore.getState().markDraftThreadPromoting(draftId, target);
+          clearComposerDraftContent(composerDraftTarget);
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(target),
+          });
+        } else {
+          toastManager.add({
+            type: "info",
+            title: m(msg("Workers thread accepted")),
+            description: m(
+              msg(
+                "Your edited draft was preserved. Open the existing thread; do not resend this draft.",
+              ),
+            ),
+            actionProps: {
+              children: m(msg("Open")),
+              onClick: () => {
+                if (!isCurrentOwnerWorkersReceipt(result.receipt)) return;
+                void navigate({
+                  to: "/$environmentId/$threadId",
+                  params: buildThreadRouteParams(target),
+                });
+              },
+            },
+          });
+        }
+        return; // Sole owner authority create already launched; never send an ordinary turn.
+      }
+    }
+
     const isCurrentRouteThread = () => currentRouteThreadKeyRef.current === routeThreadKey;
     const fork =
       !queuedRunEdit.isEditing &&
@@ -601,18 +758,22 @@ export function useComposerSend(input: ComposerSendInput) {
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       toastManager.add({
         type: "warning",
-        ...loadBalancingSendWarning(
-          {
-            pending: loadBalancing.pending,
-            threadContexts: draft ? referencedThreadContexts(draft) : [],
-            candidateEnvironmentIds: logicalProjectEnvironments.map(
-              (candidate) => candidate.environmentId,
-            ),
-            draftEnvironmentId: environmentId,
-            linkedEnvironments,
-          },
-          m,
-        ),
+        // Owner placement waits truthfully: no manual-override suggestion and
+        // no local fallback — the draft stays unsent until a worker can take it.
+        ...(ownerPlacementPolicy
+          ? automaticWorkersSendWarning(m, loadBalancing.pending)
+          : loadBalancingSendWarning(
+              {
+                pending: loadBalancing.pending,
+                threadContexts: draft ? referencedThreadContexts(draft) : [],
+                candidateEnvironmentIds: logicalProjectEnvironments.map(
+                  (candidate) => candidate.environmentId,
+                ),
+                draftEnvironmentId: environmentId,
+                linkedEnvironments,
+              },
+              m,
+            )),
       });
       return;
     }
@@ -2045,6 +2206,9 @@ export function useComposerSend(input: ComposerSendInput) {
     return { result, draftReady: draftStatus === "ready", sameRoute };
   };
   const sendWithEnvironmentRefresh = async (...args: Parameters<typeof onSend>) => {
+    // Owner drafts use the common authority boundary before any generic picker.
+    // That boundary performs the explicit local preparation itself.
+    if (ownerPlacementPolicy && isLocalDraftThread && draftId) return onSend(...args);
     const refresh =
       args[3] || sendInFlightRef.current || readPendingEnvironmentChange() !== null
         ? null

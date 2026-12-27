@@ -6,6 +6,7 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { submittedThreadParams } from "../features/threads/thread-route-state";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Cause from "effect/Cause";
@@ -164,6 +165,7 @@ vi.mock("./use-composer-drafts", async () => {
   return {
     composerDraftsAtom: Atom.make({}),
     removeDeliveredCloudQueuedMessage: async () => {},
+    dropUnreadableComposerDrafts: () => [],
     appendComposerDraftAttachments: vi.fn(),
     clearComposerDraft: vi.fn(),
     clearComposerDraftContent: vi.fn(),
@@ -402,6 +404,30 @@ afterEach(() => {
 });
 
 describe("queued task operation access", () => {
+  it("delivers the first follow-up once on the adopted worker even if the primary is writable", async () => {
+    const accepted = submittedThreadParams("secondary", "thread");
+    const followUp = message({
+      environmentId: EnvironmentId.make(accepted.environmentId),
+      threadId: ThreadId.make(accepted.threadId),
+      text: "First follow-up",
+    });
+    await state.manager.enqueue(followUp);
+    startDelivery();
+    expect(state.start).not.toHaveBeenCalled();
+    expect(remaining()).toEqual([followUp]);
+    setOperateGrant("secondary", true);
+    await runDrain();
+    startDelivery();
+    expect(remaining()).toEqual([]);
+    expect(state.start).toHaveBeenCalledOnce();
+    expect(state.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        environmentId: "secondary",
+        input: expect.objectContaining({ threadId: "thread" }),
+      }),
+    );
+  });
+
   it("parks a connected read-only target, then delivers its unchanged queue after a grant", async () => {
     const queued = message();
     await state.manager.enqueue(queued);

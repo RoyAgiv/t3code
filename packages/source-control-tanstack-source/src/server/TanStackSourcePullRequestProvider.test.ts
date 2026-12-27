@@ -58,7 +58,23 @@ const FILES = {
   ],
 };
 
+const AUTO_MERGE_CASES = [
+  { number: 45, autoMerge: { method: "merge" }, enabled: true, method: "merge" },
+  { number: 46, autoMerge: { method: "squash" }, enabled: true, method: "squash" },
+  { number: 47, autoMerge: { method: "future" }, enabled: true, method: undefined },
+  { number: 48, autoMerge: null, enabled: false, method: undefined },
+] as const;
+
 const RESPONSES: Record<string, unknown> = {
+  ...Object.fromEntries(
+    AUTO_MERGE_CASES.flatMap(({ number, autoMerge }) => [
+      [`/repos/acme/web/pulls/${number}`, { ...PRIVATE_PULL, number, autoMerge }],
+      [`/repos/acme/web/pulls/${number}/files`, FILES],
+      [`/repos/acme/web/pulls/${number}/checks`, { checks: [], upToDate: null, mayMerge: true }],
+      [`/repos/acme/web/pulls/${number}/stack`, { members: [] }],
+      [`/repos/acme/web/ci/runs?pull=${number}&limit=30`, { items: [], next: null }],
+    ]),
+  ),
   "/repos/acme/web/pulls/42": PRIVATE_PULL,
   "/repos/acme/web/pulls/42/files": FILES,
   "/repos/acme/web/pulls/42/checks": { checks: [], upToDate: null, mayMerge: true },
@@ -133,6 +149,27 @@ describe("TanStackSourcePullRequestProvider.getChangeRequest", () => {
           [detail.changedFiles, detail.additions, detail.deletions],
           [2, 7, 1],
         );
+      }),
+  );
+});
+
+describe("TanStackSourcePullRequestProvider auto-merge", () => {
+  it.effect.each(AUTO_MERGE_CASES)(
+    "preserves known methods and omits unknown/off method: $number",
+    ({ number, enabled, method }) =>
+      Effect.gen(function* () {
+        const service = yield* provider;
+        const input = { host: HOST, repository: "acme/web", cwd: "/repo", number };
+        if (service.getChangeRequestSummary === undefined) {
+          return yield* Effect.die("Source summary reader is unavailable");
+        }
+        const summary = yield* service.getChangeRequestSummary(input);
+        const detail = yield* service.getChangeRequest(input);
+        for (const result of [summary, detail]) {
+          assert.strictEqual(result.autoMergeEnabled, enabled);
+          if (method === undefined) assert.isFalse("autoMergeMethod" in result);
+          else assert.strictEqual(result.autoMergeMethod, method);
+        }
       }),
   );
 });

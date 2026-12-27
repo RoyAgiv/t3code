@@ -33,6 +33,7 @@ export const AuthPairingLinkRecord = Schema.Struct({
   subject: Schema.String,
   label: Schema.NullOr(Schema.String),
   proofKeyThumbprint: Schema.NullOr(Schema.String),
+  cloudOwnerProvenance: Schema.optionalKey(Schema.NullOr(Schema.String)),
   createdAt: Schema.DateTimeUtcFromString,
   expiresAt: Schema.DateTimeUtcFromString,
   consumedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
@@ -52,6 +53,7 @@ export const CreateAuthPairingLinkInput = Schema.Struct({
   subject: Schema.String,
   label: Schema.NullOr(Schema.String),
   proofKeyThumbprint: Schema.NullOr(Schema.String),
+  cloudOwnerProvenance: Schema.optionalKey(Schema.String),
   requiresConnectApproval: Schema.optionalKey(Schema.Boolean),
   createdAt: Schema.DateTimeUtcFromString,
   expiresAt: Schema.DateTimeUtcFromString,
@@ -124,6 +126,7 @@ const AuthPairingLinkRawDbRow = Schema.Struct({
   subject: Schema.Unknown,
   label: Schema.Unknown,
   proofKeyThumbprint: Schema.Unknown,
+  cloudOwnerProvenance: Schema.Unknown,
   createdAt: Schema.Unknown,
   expiresAt: Schema.Unknown,
   consumedAt: Schema.Unknown,
@@ -133,7 +136,13 @@ const AuthPairingLinkRawDbRow = Schema.Struct({
   requestedClient: Schema.Unknown,
 });
 
-const decodeAuthPairingLinkDbRow = Schema.decodeUnknownEffect(AuthPairingLinkRecord);
+const decodeAuthPairingLinkRecord = Schema.decodeUnknownEffect(AuthPairingLinkRecord);
+const decodeAuthPairingLinkDbRow = (row: unknown) =>
+  decodeAuthPairingLinkRecord(row).pipe(
+    Effect.map(({ cloudOwnerProvenance, ...link }) =>
+      cloudOwnerProvenance == null ? link : { ...link, cloudOwnerProvenance },
+    ),
+  );
 
 export class AuthPairingLinkRepository extends Context.Service<
   AuthPairingLinkRepository,
@@ -201,6 +210,7 @@ export const make = Effect.gen(function* () {
           subject,
           label,
           proof_key_thumbprint,
+          cloud_owner_provenance,
           requires_connect_approval,
           created_at,
           expires_at,
@@ -215,6 +225,7 @@ export const make = Effect.gen(function* () {
           ${input.subject},
           ${input.label},
           ${input.proofKeyThumbprint},
+          ${input.cloudOwnerProvenance ?? null},
           ${input.requiresConnectApproval ? 1 : 0},
           ${input.createdAt},
           ${input.expiresAt},
@@ -277,6 +288,7 @@ export const make = Effect.gen(function* () {
           subject AS "subject",
           label AS "label",
           proof_key_thumbprint AS "proofKeyThumbprint",
+          cloud_owner_provenance AS "cloudOwnerProvenance",
           created_at AS "createdAt",
           expires_at AS "expiresAt",
           consumed_at AS "consumedAt",
@@ -303,6 +315,7 @@ export const make = Effect.gen(function* () {
           subject AS "subject",
           label AS "label",
           proof_key_thumbprint AS "proofKeyThumbprint",
+          cloud_owner_provenance AS "cloudOwnerProvenance",
           created_at AS "createdAt",
           expires_at AS "expiresAt",
           consumed_at AS "consumedAt",
@@ -355,6 +368,7 @@ export const make = Effect.gen(function* () {
           subject AS "subject",
           label AS "label",
           proof_key_thumbprint AS "proofKeyThumbprint",
+          cloud_owner_provenance AS "cloudOwnerProvenance",
           created_at AS "createdAt",
           expires_at AS "expiresAt",
           consumed_at AS "consumedAt",
@@ -379,6 +393,7 @@ export const make = Effect.gen(function* () {
       subject AS "subject",
       label AS "label",
       proof_key_thumbprint AS "proofKeyThumbprint",
+      cloud_owner_provenance AS "cloudOwnerProvenance",
       created_at AS "createdAt",
       expires_at AS "expiresAt",
       consumed_at AS "consumedAt",

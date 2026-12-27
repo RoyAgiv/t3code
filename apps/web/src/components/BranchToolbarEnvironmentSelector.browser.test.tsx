@@ -159,3 +159,136 @@ it("pins from an open selector without selecting or jumping rows, then reorders 
   await trigger.click();
   await expect.poll(optionLabels).toEqual(["Studio", "This machine", "VPS"]);
 });
+
+const MACBOOK = EnvironmentId.make("env-macbook");
+const WORKER = EnvironmentId.make("env-worker");
+
+function PlacementHarness({
+  automatic,
+  onAutoEnvironment,
+  onEnvironmentChange,
+}: {
+  automatic: boolean;
+  onAutoEnvironment: () => void;
+  onEnvironmentChange: (environmentId: EnvironmentId) => void;
+}) {
+  // Owner placement narrows the offered machines to the configured workstation;
+  // the draft's current (worker) machine is not itself a placement choice.
+  const availableEnvironments: readonly EnvironmentOption[] = [
+    {
+      environmentId: MACBOOK,
+      projectId: ProjectId.make("project-macbook"),
+      label: "My MacBook",
+      machine: "laptop",
+      isPrimary: false,
+    },
+  ];
+  return (
+    <BranchToolbarEnvironmentSelector
+      {...(automatic ? { autoEnvironmentLabel: "Workers" } : {})}
+      autoEnvironmentItemLabel="Workers"
+      onAutoEnvironment={onAutoEnvironment}
+      envLocked={false}
+      environmentId={WORKER}
+      availableEnvironments={availableEnvironments}
+      onEnvironmentChange={onEnvironmentChange}
+    />
+  );
+}
+
+it("offers only Workers and My MacBook under owner placement", async () => {
+  const onAutoEnvironment = vi.fn();
+  const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
+
+  await using screen = await render(
+    <PlacementHarness
+      automatic
+      onAutoEnvironment={onAutoEnvironment}
+      onEnvironmentChange={onEnvironmentChange}
+    />,
+    { router: false },
+  );
+
+  const trigger = screen.getByRole("combobox", { name: "Run on" });
+  await trigger.click();
+
+  const optionLabels = () =>
+    page
+      .getByRole("option")
+      .elements()
+      .map((element) => element.textContent?.trim());
+
+  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook"]);
+
+  // Choosing MacBook routes by its exact enrolled identity, from any origin.
+  await page.getByRole("option", { name: "My MacBook" }).click();
+  expect(onEnvironmentChange).toHaveBeenCalledWith(MACBOOK);
+  expect(onAutoEnvironment).not.toHaveBeenCalled();
+});
+
+it("keeps Workers available while placed on My MacBook", async () => {
+  const onAutoEnvironment = vi.fn();
+  const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
+
+  await using screen = await render(
+    <PlacementHarness
+      automatic={false}
+      onAutoEnvironment={onAutoEnvironment}
+      onEnvironmentChange={onEnvironmentChange}
+    />,
+    { router: false },
+  );
+
+  const trigger = screen.getByRole("combobox", { name: "Run on" });
+  await trigger.click();
+
+  const optionLabels = () =>
+    page
+      .getByRole("option")
+      .elements()
+      .map((element) => element.textContent?.trim());
+
+  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook"]);
+});
+
+it("shows an unavailable MacBook as a disabled choice instead of omitting it", async () => {
+  const onAutoEnvironment = vi.fn();
+  const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
+
+  await using screen = await render(
+    <BranchToolbarEnvironmentSelector
+      autoEnvironmentLabel="Workers"
+      autoEnvironmentItemLabel="Workers"
+      onAutoEnvironment={onAutoEnvironment}
+      envLocked={false}
+      environmentId={WORKER}
+      availableEnvironments={[
+        {
+          environmentId: MACBOOK,
+          projectId: null,
+          label: "My MacBook unavailable",
+          machine: "laptop",
+          isPrimary: false,
+          disabled: true,
+        },
+      ]}
+      onEnvironmentChange={onEnvironmentChange}
+    />,
+    { router: false },
+  );
+
+  const trigger = screen.getByRole("combobox", { name: "Run on" });
+  await trigger.click();
+
+  const optionLabels = () =>
+    page
+      .getByRole("option")
+      .elements()
+      .map((element) => element.textContent?.trim());
+
+  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook unavailable"]);
+  await expect
+    .element(page.getByRole("option", { name: "My MacBook unavailable" }))
+    .toHaveAttribute("data-disabled");
+  expect(onEnvironmentChange).not.toHaveBeenCalled();
+});

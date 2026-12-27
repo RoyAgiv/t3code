@@ -32,6 +32,8 @@ import { textDirection } from "~/textDirection";
 
 interface BranchToolbarEnvironmentSelectorProps {
   autoEnvironmentLabel?: string | undefined;
+  /** Menu-item name for automatic routing when no automatic label is active. */
+  autoEnvironmentItemLabel?: string | undefined;
   onAutoEnvironment?: (() => void) | undefined;
   envLocked: boolean;
   environmentId: EnvironmentId;
@@ -47,6 +49,7 @@ const environmentValue = (id: EnvironmentId) => `env:${id}`;
 
 export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvironmentSelector({
   autoEnvironmentLabel,
+  autoEnvironmentItemLabel,
   onAutoEnvironment,
   envLocked,
   environmentId,
@@ -71,7 +74,12 @@ export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvir
 
   const environmentItems = [
     ...(onAutoEnvironment
-      ? [{ value: AUTO_VALUE, label: autoEnvironmentLabel ?? gt`Auto balance` }]
+      ? [
+          {
+            value: AUTO_VALUE,
+            label: autoEnvironmentLabel ?? autoEnvironmentItemLabel ?? gt`Auto balance`,
+          },
+        ]
       : []),
     ...orderedEnvironments.map((env) => ({
       value: environmentValue(env.environmentId),
@@ -179,7 +187,7 @@ export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvir
             >
               <span className="inline-flex items-center gap-1.5">
                 <ScaleIcon className="size-3" aria-hidden="true" />
-                {autoEnvironmentLabel ?? gt`Auto balance`}
+                {autoEnvironmentLabel ?? autoEnvironmentItemLabel ?? gt`Auto balance`}
               </span>
             </SelectItem>
           )}
@@ -196,7 +204,8 @@ export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvir
                   value={environmentValue(env.environmentId)}
                   data-pin-item-id={env.environmentId}
                   disabled={
-                    onEnvironmentChange === undefined && env.environmentId !== environmentId
+                    env.disabled === true ||
+                    (onEnvironmentChange === undefined && env.environmentId !== environmentId)
                   }
                 >
                   <span className="flex w-full min-w-0 items-center gap-1.5">

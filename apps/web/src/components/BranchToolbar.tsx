@@ -160,6 +160,9 @@ interface BranchToolbarProps {
   startFromOrigin: boolean;
   onStartFromOriginChange: (startFromOrigin: boolean) => void;
   autoEnvironmentLabel?: string | undefined;
+  autoEnvironmentItemLabel?: string | undefined;
+  /** When set, the machine menus offer exactly these environments. */
+  environmentOptionsOverride?: readonly EnvironmentOption[] | undefined;
   onAutoEnvironment?: (() => void) | undefined;
   envLocked: boolean;
   machineLocked?: boolean;
@@ -214,6 +217,8 @@ interface RunContextSelectorProps {
   /** False when the folder has no repository a worktree could come from. */
   offersWorkspaceModes: boolean;
   autoEnvironmentLabel?: string | undefined;
+  autoEnvironmentItemLabel?: string | undefined;
+  environmentOptionsOverride?: readonly EnvironmentOption[] | undefined;
   onAutoEnvironment?: (() => void) | undefined;
   envLocked: boolean;
   envModeLocked: boolean;
@@ -239,6 +244,8 @@ const RunContextSelector = memo(function RunContextSelector({
   forceNewWorktree: requestedForceNewWorktree,
   offersWorkspaceModes,
   autoEnvironmentLabel,
+  autoEnvironmentItemLabel,
+  environmentOptionsOverride,
   onAutoEnvironment,
   envLocked,
   envModeLocked,
@@ -263,13 +270,16 @@ const RunContextSelector = memo(function RunContextSelector({
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const pinShortcutLabel = shortcutLabelForCommand(keybindings, "thread.pin");
   const composerFloatingLayerProps = useComposerMenuProps();
+  const effectiveEnvironments = environmentOptionsOverride ?? availableEnvironments;
   const orderedEnvironments = useOrderWhileOpen(
-    availableEnvironments ?? [],
+    effectiveEnvironments ?? [],
     (env) => env.environmentId,
     menuOpen,
   );
   const activeEnvironment =
-    availableEnvironments?.find((env) => env.environmentId === environmentId) ?? null;
+    effectiveEnvironments?.find((env) => env.environmentId === environmentId) ??
+    availableEnvironments?.find((env) => env.environmentId === environmentId) ??
+    null;
   // A folder no worktree can come from runs threads in place, whatever mode was requested.
   const forceNewWorktree = offersWorkspaceModes && requestedForceNewWorktree;
   const effectiveEnvMode = offersWorkspaceModes ? requestedEnvMode : "local";
@@ -456,7 +466,7 @@ const RunContextSelector = memo(function RunContextSelector({
                     <span className="flex min-w-0 items-center gap-1.5">
                       <ScaleIcon className="size-3" aria-hidden="true" />
                       <span className="min-w-0 truncate">
-                        {autoEnvironmentLabel ?? gt`Auto balance`}
+                        {autoEnvironmentLabel ?? autoEnvironmentItemLabel ?? gt`Auto balance`}
                       </span>
                     </span>
                   </MenuRadioItem>
@@ -473,7 +483,9 @@ const RunContextSelector = memo(function RunContextSelector({
                       <MenuRadioItem
                         data-pin-item-id={env.environmentId}
                         disabled={
-                          envLocked || (!onEnvironmentChange && env.environmentId !== environmentId)
+                          env.disabled === true ||
+                          envLocked ||
+                          (!onEnvironmentChange && env.environmentId !== environmentId)
                         }
                         value={env.environmentId}
                         closeOnClick
@@ -757,6 +769,8 @@ export const BranchToolbar = memo(function BranchToolbar({
   startFromOrigin,
   onStartFromOriginChange,
   autoEnvironmentLabel,
+  autoEnvironmentItemLabel,
+  environmentOptionsOverride,
   onAutoEnvironment,
   envLocked,
   machineLocked = envLocked,
@@ -822,8 +836,12 @@ export const BranchToolbar = memo(function BranchToolbar({
   const addTargets = machineLocked ? [] : cloneTargets;
   const onAddToMachine = (targetEnvironmentId: EnvironmentId | null) =>
     openAddProjectToMachine({ projectRef: activeProjectRef, targetEnvironmentId });
-  // A project on one machine still gets the picker when it can be added to another.
-  const hasMultipleEnvironments = (availableEnvironments?.length ?? 0) > 1 || addTargets.length > 0;
+  // A project on one machine still gets the picker when it can be added to
+  // another — or when owner placement narrows the choices to its two options.
+  const hasMultipleEnvironments =
+    (availableEnvironments?.length ?? 0) > 1 ||
+    addTargets.length > 0 ||
+    environmentOptionsOverride !== undefined;
   const showEnvironmentPicker =
     !machineLocked && hasMultipleEnvironments && onEnvironmentChange !== undefined;
   const activeEnvironmentOption =
@@ -852,6 +870,8 @@ export const BranchToolbar = memo(function BranchToolbar({
     offersWorkspaceModes: showGitControls,
     workspaceRoot: activeProject.workspaceRoot,
     autoEnvironmentLabel,
+    autoEnvironmentItemLabel,
+    environmentOptionsOverride,
     onAutoEnvironment,
     envLocked,
     envModeLocked,
@@ -866,7 +886,9 @@ export const BranchToolbar = memo(function BranchToolbar({
     previousWorktreeLabel,
     previousWorktreeBranch: previousWorktreeSeed?.branch ?? null,
     onUsePreviousWorktree,
-    addTargets,
+    // Owner placement's routine menu has exactly two choices; adding the
+    // project to another machine stays in the advanced settings controls.
+    addTargets: environmentOptionsOverride !== undefined ? [] : addTargets,
     onAddToMachine,
   } satisfies RunContextSelectorProps;
 
@@ -939,12 +961,15 @@ export const BranchToolbar = memo(function BranchToolbar({
             <>
               <BranchToolbarEnvironmentSelector
                 autoEnvironmentLabel={autoEnvironmentLabel}
+                autoEnvironmentItemLabel={autoEnvironmentItemLabel}
                 onAutoEnvironment={onAutoEnvironment}
                 envLocked={machineLocked}
                 environmentId={environmentId}
-                availableEnvironments={availableEnvironments}
+                availableEnvironments={environmentOptionsOverride ?? availableEnvironments}
                 {...(showEnvironmentPicker ? { onEnvironmentChange } : {})}
-                {...(addTargets.length > 0 ? { onAddToMachine: () => onAddToMachine(null) } : {})}
+                {...(environmentOptionsOverride === undefined && addTargets.length > 0
+                  ? { onAddToMachine: () => onAddToMachine(null) }
+                  : {})}
               />
               {showGitControls ? (
                 <Separator

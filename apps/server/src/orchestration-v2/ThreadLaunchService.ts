@@ -6,6 +6,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import type { ThreadToolOverrides } from "@t3tools/contracts/agentTools";
 import {
   CommandId,
+  isReservedMacsConnectCommandId,
   ProjectId,
   ThreadId,
   type MessageId,
@@ -1595,6 +1596,12 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      if (isReservedMacsConnectCommandId(request.commandId)) {
+        return yield* mapError(
+          request,
+          "resolve-project",
+        )("Reserved Macs Connect command ID is not accepted for mutations.");
+      }
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =

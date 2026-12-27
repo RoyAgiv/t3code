@@ -12,6 +12,7 @@ import {
 import { pullRequestRoutingConnectionKey } from "./pullRequestRoutingPermissions.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
+  addressLabelText,
   connectionRouteId,
   connectionRouteKind,
   connectionRouteLabelText,
@@ -113,6 +114,24 @@ describe("connection routes", () => {
     expect(
       connectionRouteLabelText(direct("ts", "http://desk.tail1234.ts.net:3773/"), resolve),
     ).toBe("Tailscale");
+  });
+
+  it("uses the public hostname and localizes the fallback only when URL evidence is missing", () => {
+    const translated: string[] = [];
+    const resolve: M = (encodedMsg, options) => {
+      const english = mSource(encodedMsg, options);
+      translated.push(String(english));
+      return `[${english}]` as typeof english;
+    };
+    expect(addressLabelText("public", "https://Desk.Example.com:3773/path", resolve)).toBe(
+      "desk.example.com",
+    );
+    // A valid URL without a hostname previously returned an empty string, not the fallback.
+    expect(addressLabelText("public", "file:///fixture", resolve)).toBe("");
+    expect(translated).toEqual([]);
+    expect(addressLabelText("public", null, resolve)).toBe("[Remote link]");
+    expect(addressLabelText("public", "not a URL", resolve)).toBe("[Remote link]");
+    expect(translated).toEqual(["Remote link", "Remote link"]);
   });
 
   it("places a new route after faster kinds and ahead of T3 Connect", () => {

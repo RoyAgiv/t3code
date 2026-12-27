@@ -134,6 +134,33 @@ it.effect("a run still waits while one of the things it started side by side is 
   ),
 );
 
+it.effect("only a completed step in an unpaused run resets the pause count", () =>
+  withStore(
+    Effect.gen(function* () {
+      const store = yield* WorkflowStore.WorkflowStore;
+      yield* store.runStarted({
+        runId: "pause-reset",
+        workflow: "fixture",
+        version: 1,
+        engineTag: "fixture@1",
+        idempotencyKey: "pause-reset",
+        input: {},
+      });
+      yield* store.stepStarted("pause-reset", "failed", "agent");
+      yield* store.stepStarted("pause-reset", "beside", "agent");
+      assert.isTrue(yield* store.runPaused("pause-reset", "fixture pause"));
+      yield* store.stepEnded("pause-reset", "beside", "completed", null);
+      assert.equal(Number((yield* store.run("pause-reset"))?.pauses), 1);
+      assert.isTrue(yield* store.runUnpaused("pause-reset"));
+      yield* store.stepEnded("pause-reset", "failed", "failed", "fixture failure");
+      assert.equal(Number((yield* store.run("pause-reset"))?.pauses), 1);
+      yield* store.stepStarted("pause-reset", "progress", "agent");
+      yield* store.stepEnded("pause-reset", "progress", "completed", null);
+      assert.equal(Number((yield* store.run("pause-reset"))?.pauses), 0);
+    }),
+  ),
+);
+
 it.effect("keeps each thing a run touched once, with what the latest touch knew", () =>
   withStore(
     Effect.gen(function* () {

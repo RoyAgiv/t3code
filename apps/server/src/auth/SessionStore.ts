@@ -410,6 +410,7 @@ export class SessionStore extends Context.Service<
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly client?: AuthClientMetadata;
       readonly proofKeyThumbprint?: string;
+      readonly cloudOwnerProvenance?: string;
       readonly runtimeModeCeiling?: RuntimeMode;
       readonly peerLink?: boolean;
       readonly replaceActiveForSubjectAndMethod?: boolean;
@@ -480,6 +481,11 @@ export class SessionStore extends Context.Service<
     readonly revokeAllExcept: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<number, SessionCredentialInternalError>;
+    /** Fresh internal row proof; never includes a token or raw account identifier. */
+    readonly readCloudConnectOwnerProvenance?: (
+      sessionId: AuthSessionId,
+      jkt: string,
+    ) => Effect.Effect<string | null>;
     readonly proofKeyThumbprintOf: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<Option.Option<string>, SessionCredentialInternalError>;
@@ -778,6 +784,12 @@ const make = Effect.gen(function* () {
         issuedAt,
         expiresAt: sessionExpiresAt,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+        ...(claims.sub === "cloud-connect" &&
+        claims.method === "dpop-access-token" &&
+        claims.jkt &&
+        input?.cloudOwnerProvenance
+          ? { cloudOwnerProvenance: input.cloudOwnerProvenance }
+          : {}),
       } satisfies AuthSessions.CreateAuthSessionInput;
       const replacedSessionIds = yield* (
         input?.replaceSessionId !== undefined || input?.replaceActiveForSubjectAndMethod
@@ -1235,6 +1247,26 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const readCloudConnectOwnerProvenance: NonNullable<
+    SessionStore["Service"]["readCloudConnectOwnerProvenance"]
+  > = Effect.fn("SessionStore.readCloudConnectOwnerProvenance")(
+    function* (sessionId, jkt) {
+      const row = yield* authSessions.getById({ sessionId });
+      const now = yield* DateTime.now;
+      if (
+        Option.isNone(row) ||
+        row.value.subject !== "cloud-connect" ||
+        row.value.method !== "dpop-access-token" ||
+        row.value.proofKeyThumbprint !== jkt ||
+        row.value.revokedAt !== null ||
+        row.value.expiresAt.epochMilliseconds <= now.epochMilliseconds
+      )
+        return null;
+      return row.value.cloudOwnerProvenance ?? null;
+    },
+    Effect.orElseSucceed(() => null),
+  );
+
   const proofKeyThumbprintOf: SessionStore["Service"]["proofKeyThumbprintOf"] = (sessionId) =>
     authSessions
       .getProofKeyThumbprint({ sessionId })
@@ -1388,6 +1420,7 @@ const make = Effect.gen(function* () {
     },
     revoke,
     revokeAllExcept,
+    readCloudConnectOwnerProvenance,
     proofKeyThumbprintOf,
     revokeByProofKey,
     markConnected,

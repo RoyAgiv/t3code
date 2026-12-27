@@ -10,6 +10,12 @@ import {
 
 describe("decodePreferences", () => {
   it("defaults a missing or unreadable file", () => {
+    expect(DEFAULT_PREFERENCES.ownerPlacementPolicy).toBeNull();
+    expect(decodePreferences(JSON.stringify({})).ownerPlacementPolicy).toBeNull();
+    expect(
+      decodePreferences(JSON.stringify({ ownerPlacementPolicy: { invalid: true } }))
+        .ownerPlacementPolicy,
+    ).toBeNull();
     expect(DEFAULT_PREFERENCES.streamingHapticsEnabled).toBe(false);
     expect(DEFAULT_PREFERENCES.resizeImageAttachments).toBe(true);
     expect(decodePreferences(undefined)).toEqual(DEFAULT_PREFERENCES);
@@ -107,6 +113,11 @@ describe("decodePreferences", () => {
       labsWarningAccepted: true,
       useLastProjectForNewThreads: false,
       lastThreadProject: { environmentId: "env-1", projectId: "proj-1" },
+      ownerPlacementPolicy: {
+        macbookEnvironmentId: EnvironmentId.make("env-mbp"),
+        workerEnvironmentIds: [EnvironmentId.make("env-a2")],
+        heldEnvironmentIds: [EnvironmentId.make("env-a1")],
+      },
       navigationTabOrder: ["threads", "issues", "pullRequests", "usage"],
       hiddenNavigationTabs: ["usage"],
       threadSwipes: { full: "pin", secondary: "copy-thread" },

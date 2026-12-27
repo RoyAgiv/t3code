@@ -174,6 +174,7 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import { macbookEnvironmentId as resolveMacbookEnvironmentId } from "@t3tools/client-runtime/placement-policy";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { projectScriptCwd, resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -1602,21 +1603,30 @@ export default function ChatView(props: ChatViewProps) {
       activeProviderThreadId: serverThread?.activeProviderThreadId ?? null,
     });
   const machineLocked = workspaceLocked || hasSecuredKeys;
+  const ownerPlacementPolicy = useClientSettings((settings) => settings.ownerPlacementPolicy);
   // onEnvironmentChange only retargets an unsent draft. machineLocked alone does not
   // rule out a started thread: one whose machine is offline never loads its
   // messages, so it would otherwise be offered a machine picker that does nothing.
+  // Owner placement may offer its two choices even on a single-machine project.
   const canChangeEnvironment =
-    hasMultipleEnvironments && !machineLocked && draftId !== null && !draftThread?.promotedTo;
+    (hasMultipleEnvironments || ownerPlacementPolicy !== null) &&
+    !machineLocked &&
+    draftId !== null &&
+    !draftThread?.promotedTo;
 
   const loadBalancingSettings = useClientSettings((settings) => ({
     loadBalancingEnabled: settings.loadBalancingEnabled,
     loadBalancingWeights: settings.loadBalancingWeights,
   }));
+  // Owner placement defaults fresh drafts to Automatic workers once configured,
+  // without the legacy generic balancing switch — and without requiring
+  // multiple machines to exist: with zero ready workers the draft waits
+  // unsent instead of silently running on the local machine.
   const canAutoBalanceDraft = Boolean(
     draftId &&
     !machineLocked &&
-    canAutoBalanceEnvironments &&
-    loadBalancingSettings.loadBalancingEnabled,
+    ((canAutoBalanceEnvironments && loadBalancingSettings.loadBalancingEnabled) ||
+      (ownerPlacementPolicy !== null && !activeProjectIsScratch)),
   );
   const composerHasAttachments = useComposerDraftStore((store) => {
     if (!canAutoBalanceDraft) return false;
@@ -1631,6 +1641,45 @@ export default function ChatView(props: ChatViewProps) {
     (!draftThread?.branch || draftThread.environmentSelection === "auto") &&
     !draftThread?.worktreePath,
   );
+  // Restrict the menu on every owner draft, including drafts with context
+  // that cannot move. Existing threads never get a destination switch.
+  const placementMacbookId =
+    ownerPlacementPolicy !== null
+      ? resolveMacbookEnvironmentId(
+          logicalProjectEnvironments.map((candidate) => ({
+            environmentId: candidate.environmentId,
+            os: environmentById.get(candidate.environmentId)?.serverConfig?.environment.platform.os,
+          })),
+          ownerPlacementPolicy,
+        )
+      : null;
+  const placementEnvironmentOptions =
+    ownerPlacementPolicy !== null && draftId !== null && !draftThread?.promotedTo
+      ? (() => {
+          const macbook = placementMacbookId
+            ? logicalProjectEnvironments.find(
+                (candidate) => candidate.environmentId === placementMacbookId,
+              )
+            : undefined;
+          // Enrolled but disconnected stays visible-yet-unavailable.
+          const macbookConnected =
+            macbook !== undefined &&
+            !ownerPlacementPolicy.heldEnvironmentIds.includes(macbook.environmentId) &&
+            environmentById.get(macbook.environmentId)?.connection.phase === "connected";
+          return macbook && macbookConnected
+            ? [{ ...macbook, label: gt`My MacBook` }]
+            : [
+                {
+                  environmentId: ownerPlacementPolicy.macbookEnvironmentId,
+                  projectId: null,
+                  label: gt`My MacBook unavailable`,
+                  isPrimary: false,
+                  machine: "laptop" as const,
+                  disabled: true,
+                },
+              ];
+        })()
+      : undefined;
   const referencedThreadContexts = useComposerDraftStore(
     useShallow((store) => {
       if (!automaticEnvironment) return EMPTY_THREAD_CONTEXTS;
@@ -2238,6 +2287,7 @@ export default function ChatView(props: ChatViewProps) {
     environmentById,
     providersByEnvironment,
     loadBalancingSettings,
+    ownerPlacementPolicy,
     referencedThreadContexts,
     activeProviderInstanceId,
     selectedProvider,
@@ -3415,6 +3465,15 @@ export default function ChatView(props: ChatViewProps) {
       "composer.cycleHost": ({ event }) => {
         if (!canChangeEnvironment) return false;
         if (event.repeat) return;
+        if (ownerPlacementPolicy) {
+          if (readPendingEnvironmentChange()) return;
+          if (draftThread?.environmentSelection === "manual") {
+            if (canAutoBalanceDraft) onAutoEnvironmentStable();
+          } else if (placementMacbookId) {
+            onEnvironmentChangeStable(ownerPlacementPolicy.macbookEnvironmentId);
+          }
+          return;
+        }
         const currentId = readPendingEnvironmentChange()?.environmentId ?? environmentId;
         const index = logicalProjectEnvironments.findIndex(
           (env) => env.environmentId === currentId,
@@ -3695,6 +3754,7 @@ export default function ChatView(props: ChatViewProps) {
     openUsageLimits,
     clearUsageLimitsFor,
     needsLoadBalancing,
+    ownerPlacementPolicy,
     loadBalancing,
     refreshBeforeSend,
     readPendingEnvironmentChange,
@@ -4728,13 +4788,12 @@ export default function ChatView(props: ChatViewProps) {
                                     ? { onEnvironmentChange: onEnvironmentChangeStable }
                                     : {})}
                                   autoEnvironmentLabel={autoEnvironmentLabel}
+                                  autoEnvironmentItemLabel={
+                                    ownerPlacementPolicy !== null ? gt`Workers` : undefined
+                                  }
+                                  environmentOptionsOverride={placementEnvironmentOptions}
                                   onAutoEnvironment={
-                                    draftId &&
-                                    !machineLocked &&
-                                    canAutoBalanceEnvironments &&
-                                    loadBalancingSettings.loadBalancingEnabled
-                                      ? onAutoEnvironmentStable
-                                      : undefined
+                                    canAutoBalanceDraft ? onAutoEnvironmentStable : undefined
                                   }
                                   availableEnvironments={logicalProjectEnvironments}
                                   {...(isServerThread
@@ -4835,14 +4894,9 @@ export default function ChatView(props: ChatViewProps) {
                   machineLocked={machineLocked}
                   availableEnvironments={logicalProjectEnvironments}
                   autoEnvironmentLabel={autoEnvironmentLabel}
-                  onAutoEnvironment={
-                    draftId &&
-                    !machineLocked &&
-                    canAutoBalanceEnvironments &&
-                    loadBalancingSettings.loadBalancingEnabled
-                      ? onAutoEnvironmentStable
-                      : undefined
-                  }
+                  autoEnvironmentItemLabel={ownerPlacementPolicy !== null ? gt`Workers` : undefined}
+                  environmentOptionsOverride={placementEnvironmentOptions}
+                  onAutoEnvironment={canAutoBalanceDraft ? onAutoEnvironmentStable : undefined}
                   {...(canChangeEnvironment
                     ? { onEnvironmentChange: onEnvironmentChangeStable }
                     : {})}
