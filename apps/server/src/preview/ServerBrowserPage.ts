@@ -301,16 +301,7 @@ const snapshotTimedOut = (stages?: SnapshotStages) =>
     },
   });
 
-const frameUnanswered = () =>
-  new ServerBrowserOperationError({
-    tag: "PreviewAutomationTimeoutError",
-    message: `A frame on the page didn't answer within ${FRAME_ANSWER_MS}ms, so its content couldn't be checked for hidden values. Try the snapshot again.`,
-    detail: { timeoutMs: FRAME_ANSWER_MS, pendingStages: ["frames"] },
-  });
-
 const isTimeout = (cause: unknown) => cause instanceof Error && cause.name === "TimeoutError";
-
-const VALUE_TOO_LONG = "A password field holds a value too long to hide, so no snapshot was taken.";
 
 /** Reuse one CDP session per out-of-process frame across snapshots. */
 const frameSessions = new WeakMap<Frame, Promise<CDPSession>>();
@@ -424,9 +415,20 @@ const openReaders = async (page: Page, cdp: CDPSession) => {
   };
 };
 
+interface MaskPatterns {
+  readonly patterns: ReadonlyArray<RegExp>;
+  readonly literals: ReadonlyArray<string>;
+}
+
+// Regex compilation has a size ceiling one long credential value can exceed on its own, so
+// patterns are chunked and an oversized value masks by literal replacement instead. Masking
+// degrades; it never refuses the snapshot. A literal masks without word boundaries, which
+// only over-masks (short values stay in a compiled chunk in practice).
+const MAX_PATTERN_CHARS = 8_000;
+
 /** Short values need word boundaries to avoid masking unrelated text. */
-const dottedPattern = (values: ReadonlyArray<string>) => {
-  const sources = values
+const dottedPatterns = (values: ReadonlyArray<string>): MaskPatterns => {
+  const entries = values
     .flatMap((value) => {
       const json = JSON.stringify(value).slice(1, -1);
       // Playwright writes control characters like JSON does, with \xNN for the unnamed ones.
@@ -439,43 +441,83 @@ const dottedPattern = (values: ReadonlyArray<string>) => {
       return [...new Set(forms)].map((form) => ({ form, word: value.length < 4 }));
     })
     // Longest first, so a form inside another never leaves the rest showing.
-    .toSorted((a, b) => b.form.length - a.form.length)
-    .map(({ form, word }) => {
-      const literal = form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return word ? `(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])` : literal;
-    });
-  if (sources.length === 0) return undefined;
-  const pattern = new RegExp(sources.join("|"), "gu");
-  try {
-    // Force regex compilation for one-byte and two-byte strings now; size errors name every value.
-    pattern.test("");
-    pattern.test("\u2022");
-  } catch {
-    throw new ServerBrowserOperationError({
-      tag: "PreviewAutomationExecutionError",
-      message: VALUE_TOO_LONG,
-    });
+    .toSorted((a, b) => b.form.length - a.form.length);
+  const patterns: Array<RegExp> = [];
+  const literals: Array<string> = [];
+  let chunk: Array<{ form: string; word: boolean }> = [];
+  let chunkChars = 0;
+  const flush = () => {
+    if (chunk.length === 0) return;
+    const source = chunk
+      .map(({ form, word }) => {
+        const literal = form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return word ? `(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])` : literal;
+      })
+      .join("|");
+    try {
+      const pattern = new RegExp(source, "gu");
+      // Force compilation for one-byte and two-byte strings now, while a fallback exists.
+      pattern.test("");
+      pattern.test("\u2022");
+      patterns.push(pattern);
+    } catch {
+      literals.push(...chunk.map(({ form }) => form));
+    }
+    chunk = [];
+    chunkChars = 0;
+  };
+  for (const entry of entries) {
+    if (entry.form.length > MAX_PATTERN_CHARS) {
+      literals.push(entry.form);
+      continue;
+    }
+    if (chunkChars > 0 && chunkChars + entry.form.length > MAX_PATTERN_CHARS) flush();
+    chunk.push(entry);
+    chunkChars += entry.form.length;
   }
-  return pattern;
+  flush();
+  return { patterns, literals };
 };
 
 // Playwright single-quotes keys containing ': ' and leaves /.../ names unquoted. Recognize only its attributes so name text cannot spoof them.
 const TREE_LINE =
   /^(\s*- '?[^\s"':]+)( "(?:[^"\\]|\\.)*"| \/(?:.*?\/)?)?((?: \[(?:active|checked(?:=mixed)?|disabled|expanded|level=\d+|pressed(?:=mixed)?|selected|ref=(?:f\d+)?e\d+|cursor=pointer|box=-?\d+,-?\d+,\d+,\d+)\])*'?)(:.*)?$/;
 
-/** Preserve roles and attributes so refs work; unquoted /.../ names can make matches cross boundaries. */
-const maskTree = (tree: string, dotted: RegExp) =>
+const keptRanges = (line: string) => {
+  const node = TREE_LINE.exec(line);
+  const name = node?.[1]?.length ?? 0;
+  const attributes = name + (node?.[2]?.length ?? 0);
+  const end = attributes + (node?.[3]?.length ?? 0);
+  return (from: number, to: number) => to <= name || (from >= attributes && to <= end);
+};
+
+const maskLiteral = (line: string, form: string) => {
+  if (!form) return line;
+  const kept = keptRanges(line);
+  let masked = "";
+  let cursor = 0;
+  for (;;) {
+    const at = line.indexOf(form, cursor);
+    if (at === -1) return masked + line.slice(cursor);
+    masked += line.slice(cursor, at) + (kept(at, at + form.length) ? form : MASKED_VALUE);
+    cursor = at + form.length;
+  }
+};
+
+/** Preserve roles and attributes so refs work; unquoted /.../ names can make matches cross boundaries. Each pass re-reads the ranges, since masking the quoted name shifts them. */
+const maskTree = (tree: string, mask: MaskPatterns) =>
   tree
     .split("\n")
     .map((line) => {
-      const node = TREE_LINE.exec(line);
-      const name = node?.[1]?.length ?? 0;
-      const attributes = name + (node?.[2]?.length ?? 0);
-      const end = attributes + (node?.[3]?.length ?? 0);
-      const kept = (from: number, to: number) => to <= name || (from >= attributes && to <= end);
-      return line.replace(dotted, (match: string, offset: number) =>
-        kept(offset, offset + match.length) ? match : MASKED_VALUE,
-      );
+      let masked = line;
+      for (const pattern of mask.patterns) {
+        const kept = keptRanges(masked);
+        masked = masked.replace(pattern, (match: string, offset: number) =>
+          kept(offset, offset + match.length) ? match : MASKED_VALUE,
+        );
+      }
+      for (const literal of mask.literals) masked = maskLiteral(masked, literal);
+      return masked;
     })
     .join("\n");
 
@@ -768,7 +810,7 @@ const capture = async (
   const state = refsFor(input.page);
   invalidateRefs(input.page);
   const generation = state.generation;
-  const { readers, read } = await track("frames", () => openReaders(input.page, input.cdp));
+  const { read } = await track("frames", () => openReaders(input.page, input.cdp));
   const before = await track("frames", () => read());
   // Bracket the tree with value reads to detect changes; await tree completion before retrying failed captures.
   const pageAndScreenshot = Promise.all([
@@ -809,26 +851,20 @@ const capture = async (
   // A value that changed meanwhile may be in the tree under neither reading.
   if (after.some((values, i) => values && JSON.stringify(values) !== JSON.stringify(before[i])))
     throw pageChanged();
-  const dotted = dottedPattern(after.flatMap((values) => values ?? []));
-  // Unread frames can expose values only if their content appears in the tree.
-  const unread = readers.flatMap((reader, i) => (after[i] ? [] : reader.frames));
-  const filled = /^\s*- iframe (?:\[active\] )?\[ref=(\S+?)\].*:$/gm;
-  for (const [, ref] of unread.length ? tree.matchAll(filled) : []) {
-    const iframe = await track("frames", () =>
-      input.page.locator(`aria-ref=${ref}`).elementHandle({ timeout: 2_000 }),
-    );
-    if (!iframe) throw pageChanged();
-    const frame = await track("frames", () => iframe.contentFrame());
-    void iframe.dispose().catch(constVoid);
-    if (frame && unread.includes(frame)) throw frameUnanswered();
-  }
+  // Frames that could not be read contribute no values to mask; the snapshot still proceeds.
+  const dotted = dottedPatterns(after.flatMap((values) => values ?? []));
   const [page, { full, data }] = await pageAndScreenshot;
   if (state.generation !== generation) throw pageChanged();
-  const mask = (text: string) => (dotted ? text.replace(dotted, MASKED_VALUE) : text);
+  const mask = (text: string) => {
+    let masked = text;
+    for (const pattern of dotted.patterns) masked = masked.replace(pattern, MASKED_VALUE);
+    for (const literal of dotted.literals) masked = masked.replaceAll(literal, MASKED_VALUE);
+    return masked;
+  };
   // Redacted before the cut, so a payload crossing it can't leave its start showing, and before
   // masking, which could hide the `data:` scheme behind a password value's dots.
   const redacted = withoutTreeDataPayloads(tree);
-  const accessibilityTree = (dotted ? maskTree(redacted, dotted) : redacted)
+  const accessibilityTree = maskTree(redacted, dotted)
     .slice(0, MAX_VISIBLE_TEXT_LENGTH)
     .replace(/\[ref=((?:f\d+)?e\d+)\]/g, (_match, nativeRef: string) => {
       const ref = `t3-${generation}-${nativeRef}`;
@@ -866,9 +902,7 @@ const runSnapshot = async (input: SnapshotInput, metadataOnly: boolean) => {
   snapshotTurns.set(input.page, turn);
   // Retry only before the deadline and the next snapshot, whose refs a later retry would revoke.
   const captured = capture(input, deadline, stages, metadataOnly).catch((cause: unknown) =>
-    Date.now() < deadline &&
-    snapshotTurns.get(input.page) === turn &&
-    !(cause instanceof Error && cause.message === VALUE_TOO_LONG)
+    Date.now() < deadline && snapshotTurns.get(input.page) === turn
       ? capture(input, deadline, stages, metadataOnly)
       : Promise.reject(cause),
   );

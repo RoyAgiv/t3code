@@ -2663,6 +2663,55 @@ it.effect("an HTTP Basic challenge asks for credentials and sends them to Chromi
   ).pipe(Effect.provide(layer)),
 );
 
+it.effect("an agent answers an HTTP Basic challenge with its own credentials", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const page = contexts[0]!.page;
+      const session = contexts[0]!.sessions[0]!;
+      const signedIn = Promise.withResolvers<void>();
+      yield* Effect.addFinalizer(() => Effect.sync(() => signedIn.resolve()));
+      // Chromium holds the navigation until the challenge is answered.
+      page.goto.mockImplementationOnce(async () => {
+        session.emit("Fetch.authRequired", basicChallenge);
+        await signedIn.promise;
+      });
+      yield* broker.invoke({
+        scope,
+        tabId,
+        operation: "navigate",
+        input: { url: "http://localhost:18914/" },
+      });
+      const pending = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        tabId,
+        operation: "status",
+        input: {},
+      });
+      expect(pending.dialog).toMatchObject({ type: "auth" });
+      yield* broker.invoke({
+        scope,
+        tabId,
+        operation: "dialog",
+        input: {
+          accept: true,
+          authChallengeId: pending.dialog?.authChallengeId,
+          username: "tester",
+          password: "hunter2",
+        },
+      });
+      expect(session.send).toHaveBeenCalledWith("Fetch.continueWithAuth", {
+        requestId: "auth-1",
+        authChallengeResponse: {
+          response: "ProvideCredentials",
+          username: "tester",
+          password: "hunter2",
+        },
+      });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.effect("closing a tab with an unsaved-changes guard still closes it", () =>
   Effect.scoped(
     Effect.gen(function* () {

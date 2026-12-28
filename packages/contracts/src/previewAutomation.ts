@@ -151,6 +151,12 @@ export const PreviewAutomationDialogInput = Schema.Struct({
   accept: Schema.Boolean,
   promptText: Schema.optional(Schema.String),
   authChallengeId: Schema.optional(Schema.String),
+  username: Schema.optional(Schema.String).annotate({
+    description: "HTTP sign-in username, for auth dialogs answered with accept:true.",
+  }),
+  password: Schema.optional(Schema.String).annotate({
+    description: "HTTP sign-in password, for auth dialogs answered with accept:true.",
+  }),
 });
 export type PreviewAutomationDialogInput = typeof PreviewAutomationDialogInput.Type;
 

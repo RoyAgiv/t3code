@@ -3229,14 +3229,15 @@ const make = Effect.gen(function* () {
           message: "A human controls this tab.",
           reason: "humanControl",
         });
-      const response = input as PreviewAutomationDialogInput;
-      if (tab.dialog?.type === "auth" && response.accept)
-        throw new BrowserControlInterrupted({
-          message: "Enter HTTP sign-in credentials in the Browser panel.",
-          reason: "dialogPending",
-        });
-      const { accept, promptText, authChallengeId } = response;
-      await resolveDialog(tab, { accept, promptText, authChallengeId });
+      const { accept, promptText, authChallengeId, username, password } =
+        input as PreviewAutomationDialogInput;
+      await resolveDialog(tab, {
+        accept,
+        promptText,
+        authChallengeId,
+        ...(username === undefined ? {} : { username }),
+        ...(password === undefined ? {} : { password }),
+      });
       return statusWithTitle(tab, request.agentSessionId);
     }
     const agentSessionId = request.agentSessionId!;

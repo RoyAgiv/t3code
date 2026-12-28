@@ -367,6 +367,16 @@ describe("server browser element refs", () => {
     expect(await page.locator("#pw").inputValue()).toBe("next");
   });
 
+  it("snapshots a credential value too long for one mask pattern, still masked", async () => {
+    const long = "x".repeat(100_000);
+    await page.setContent(`<input id="pw" type="password" aria-label="Password">`);
+    await page.evaluate(`document.getElementById("pw").value = ${JSON.stringify(long)}`);
+    const result = await takeSnapshot();
+    const tree = String(result.accessibilityTree);
+    expect(tree).not.toContain(long);
+    expect(tree).toContain("••••••••");
+  });
+
   it("shows a data: link or blocked data: navigation by media type only", async () => {
     // Chromium keeps raw spaces and quotes in both, so a payload can't be cut at either.
     await page.setContent(`
