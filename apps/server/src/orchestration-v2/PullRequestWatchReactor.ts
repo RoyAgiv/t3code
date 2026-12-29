@@ -894,7 +894,9 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       inFlight:
         detail.mergeability === "unknown" ||
         running ||
-        detail.checks.some((check) => check.status === "action-required" && !check.placeholder),
+        // An unavailable approval lookup is a placeholder even after the last job finishes.
+        // Its recovery need not change the rollup. Retry on the existing sweep.
+        detail.checks.some((check) => check.status === "action-required" || check.placeholder),
       ...(running &&
         detail.provider === "github" &&
         detail.headSha !== undefined &&

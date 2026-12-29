@@ -721,6 +721,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       let probes = 0;
       let remainingStatus: "pending" | "action-required" | "success" = initialStatus;
       const approval = initialStatus === "action-required";
+      let approvalUnavailable = false;
       const runUrl = "https://github.com/pingdotgg/t3code/actions/runs/123";
       const host = Layer.mergeAll(
         NodeServices.layer,
@@ -745,6 +746,12 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                 checks: ["lint", "test"].map((name) => ({
                   name,
                   status: name === "test" ? remainingStatus : ("success" as const),
+                  ...(name === "test" &&
+                    approvalUnavailable && {
+                      name: "Workflow approval status",
+                      status: "action-required" as const,
+                      placeholder: true,
+                    }),
                   description: null,
                   url: name === "test" ? `${runUrl}/job/7` : null,
                   required: name === "lint",
@@ -811,8 +818,16 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         ],
         approval ? [`${runUrl} test`] : ["test"],
       );
+      // An approval lookup can fail just as the last job completes. The unchanged
+      // rollup must not suppress the next sweep, or manufacture an approval wake.
+      approvalUnavailable = true;
+      yield* TestClock.adjust("6 minutes");
+      yield* restarted.sweep;
+      yield* worker.drain();
+      assert.deepEqual(yield* summaries, initial);
+      approvalUnavailable = false;
       remainingStatus = "success";
-      yield* TestClock.adjust("10 minutes");
+      yield* TestClock.adjust("2 minutes");
       yield* restarted.sweep;
       yield* worker.drain();
       assert.deepEqual(yield* summaries, [...initial, "#12: checks passed"]);
