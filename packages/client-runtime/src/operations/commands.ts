@@ -431,7 +431,12 @@ const resendAfterSocketLoss = Effect.fn("EnvironmentCommands.resendAfterSocketLo
     const usedBy = kind === "command" ? [supervisor.target.environmentId] : [];
     const replacement = yield* Effect.acquireUseRelease(
       Effect.sync(() => setBackgroundUse(resend, usedBy)),
-      () => nextSession(supervisor, attemptSession),
+      // Surface the original transport failure if the supervisor never leaves
+      // backoff. The release handler must also clear mobile background use.
+      () =>
+        nextSession(supervisor, attemptSession).pipe(
+          Effect.timeoutOrElse({ duration: "3 minutes", orElse: () => Effect.succeedNone }),
+        ),
       () => Effect.sync(() => setBackgroundUse(resend, [])),
     );
     if (Option.isNone(replacement)) return yield* exit;
@@ -442,12 +447,13 @@ export { resendAfterSocketLoss };
 // Checking a thread's items on every update costs too much for a send whose reply is on time.
 const LATE_REPLY_DELAY = "1 second";
 
-const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(function* (
-  command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
-  resend: boolean,
-) {
+const sendWithConfirmation = Effect.fn("EnvironmentCommands.sendWithConfirmation")(function* <
+  A,
+  E,
+  R,
+>(request: Effect.Effect<A, E, R>, resend: boolean) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-  const attempt = dispatch(command).pipe(
+  const attempt = request.pipe(
     Effect.timeoutOrElse({
       duration: MESSAGE_DISPATCH_TIMEOUT,
       orElse: () =>
@@ -462,7 +468,15 @@ const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(functio
         ),
     }),
   );
-  const send = resend ? resendAfterSocketLoss(attempt) : attempt;
+  return yield* resend ? resendAfterSocketLoss(attempt) : attempt;
+});
+
+const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(function* (
+  command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
+  resend: boolean,
+) {
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const send = sendWithConfirmation(dispatch(command), resend);
   if (command.deliveryIntent !== "steer" && command.deliveryIntent !== "auto") return yield* send;
 
   // The host commits a native steer before the provider reads it. The run keeps
@@ -1014,7 +1028,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         attachments,
       },
     });
-    return yield* resend ? resendAfterSocketLoss(launch) : launch;
+    return yield* sendWithConfirmation(launch, resend);
   }
 
   const requestedMode = input.dispatchMode ?? "auto";
