@@ -18,6 +18,7 @@ import {
   allEnvironmentShellsBootstrappedAtom,
   createAllEnvironmentProjectSnapshotsReadyAtom,
   environmentShell,
+  workspaceRecoveryAtom,
 } from "./shell";
 
 const LOCAL = EnvironmentId.make("local");
@@ -177,6 +178,34 @@ describe("all environment shells bootstrapped", () => {
         LOCAL,
       ]),
     ).toBe(true);
+  });
+
+  it("distinguishes delayed hydration and a saved offline worker from a live empty workspace", () => {
+    const recovery = (
+      phase: SupervisorConnectionState["phase"],
+      status: EnvironmentShellState["status"],
+    ) => {
+      const registry = AtomRegistry.make({
+        initialValues: [
+          [environmentCatalog.catalogAtom, AsyncResult.success(catalogState([LOCAL, REMOTE]))],
+          [environmentShell.stateValueAtom(LOCAL), shellState("live")],
+          [environmentCatalog.stateAtom(REMOTE), AsyncResult.success(connectionState(phase))],
+          [environmentShell.stateValueAtom(REMOTE), shellState(status)],
+        ],
+      });
+      try {
+        return registry.get(workspaceRecoveryAtom);
+      } finally {
+        registry.dispose();
+      }
+    };
+    expect(recovery("connecting", "empty")).toBe("loading");
+    expect(recovery("offline", "empty")).toBe("unavailable");
+    expect(recovery("blocked", "cached")).toBe("unavailable");
+    expect(recovery("backoff", "cached")).toBe("unavailable");
+    expect(recovery("connected", "cached")).toBe("loading");
+    expect(recovery("connected", "synchronizing")).toBe("loading");
+    expect(recovery("connected", "live")).toBeNull();
   });
 
   it("settles with no environments when no primary is expected", () => {

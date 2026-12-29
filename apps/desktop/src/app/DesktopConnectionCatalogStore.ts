@@ -15,7 +15,6 @@ import {
 } from "@t3tools/client-runtime/platform";
 import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts/ipc";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -60,7 +59,7 @@ const DesktopConnectionCatalogStoreWriteOperation = Schema.Literals([
   "write-temporary-file",
   "replace-catalog-file",
   "preserve-undecryptable-catalog",
-  "keep-unreadable-catalog",
+  "verify-existing-catalog",
 ]);
 
 const DesktopConnectionCatalogStoreMigrationOperation = Schema.Literals([
@@ -73,6 +72,7 @@ const DesktopConnectionCatalogStoreMigrationOperation = Schema.Literals([
 const DesktopConnectionCatalogStoreProtectionOperation = Schema.Literals([
   "check-encryption-availability",
   "encrypt-catalog",
+  "decrypt-catalog",
 ]);
 
 export class DesktopConnectionCatalogStoreWriteError extends Schema.TaggedError<DesktopConnectionCatalogStoreWriteError>()(
@@ -390,24 +390,6 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  // An unreadable catalog may still hold another build's saved environments and credentials.
-  const keepUnreadableCatalogFile = Effect.gen(function* () {
-    const keptPath = `${catalogPath}.unreadable-${yield* Clock.currentTimeMillis}`;
-    yield* fileSystem.copyFile(catalogPath, keptPath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreWriteError({
-            operation: "keep-unreadable-catalog",
-            path: keptPath,
-            cause,
-          }),
-      ),
-    );
-    yield* Effect.logWarning("Kept an unreadable connection catalog before replacing it.", {
-      keptPath,
-    });
-  });
-
   const writeCatalog = Effect.fn("desktop.connectionCatalogStore.writeCatalog")(function* (
     catalog: string,
   ) {
@@ -446,10 +428,8 @@ export const make = Effect.gen(function* () {
     });
   });
 
-  // Electron regenerates its key when the OS keyring entry is lost, orphaning the catalog for
-  // good. Read it as empty so the user can reconnect, but keep a copy first: the catalog stays
-  // in place until the next save replaces it, and the content-derived name keeps repeated and
-  // concurrent reads to one backup.
+  // A failed decrypt cannot distinguish a temporarily unavailable keyring from a lost key.
+  // Keep the original in place. Concurrent reads share one content-addressed backup.
   const preserveUndecryptableCatalog = Effect.fn(
     "desktop.connectionCatalogStore.preserveUndecryptableCatalog",
   )(function* (
@@ -473,7 +453,7 @@ export const make = Effect.gen(function* () {
         Effect.mapError(preserveError),
       );
       yield* Effect.logWarning(
-        "The desktop connection catalog can no longer be decrypted; starting a new one.",
+        "Kept a copy of a desktop connection catalog that could not be decrypted.",
         { catalogPath, backupPath, reason: decryptError._tag },
       );
     }
@@ -493,14 +473,23 @@ export const make = Effect.gen(function* () {
         Effect.catchTags({
           ElectronSafeStorageDecryptError: (error) =>
             preserveUndecryptableCatalog(snapshot.raw, encryptedCatalog, error).pipe(
-              Effect.as(Option.none<string>()),
+              Effect.andThen(
+                Effect.fail(
+                  new DesktopConnectionCatalogStoreProtectionError({
+                    operation: "decrypt-catalog",
+                    catalogPath,
+                    cause: error,
+                  }),
+                ),
+              ),
             ),
         }),
       );
     },
   );
 
-  const keepUnreadableCatalog = readDocument(fileSystem, catalogPath).pipe(
+  // A stale window must not replace a newer or temporarily unreadable registry.
+  const verifyExistingCatalog = readDocument(fileSystem, catalogPath).pipe(
     Effect.flatMap(Option.match({ onNone: () => Effect.succeedNone, onSome: decryptDocument })),
     Effect.flatMap(
       Option.match({
@@ -509,18 +498,29 @@ export const make = Effect.gen(function* () {
           decodeRuntimeConnectionCatalogDocumentJson(catalog).pipe(Effect.asVoid),
       }),
     ),
-    Effect.catchTags({
-      DesktopConnectionCatalogStoreReadError: () => keepUnreadableCatalogFile,
-      DesktopConnectionCatalogStoreDocumentDecodeError: () => keepUnreadableCatalogFile,
-      DesktopConnectionCatalogStoreDecodeError: () => keepUnreadableCatalogFile,
-      SchemaError: () => keepUnreadableCatalogFile,
-    }),
+    Effect.mapError((cause) =>
+      cause._tag === "DesktopConnectionCatalogStoreProtectionError" ||
+      cause._tag === "DesktopConnectionCatalogStoreWriteError"
+        ? cause
+        : new DesktopConnectionCatalogStoreWriteError({
+            operation: "verify-existing-catalog",
+            path: catalogPath,
+            cause,
+          }),
+    ),
   );
 
-  const migrateLegacyCatalog = Effect.gen(function* () {
+  const requireEncryption = Effect.gen(function* () {
     if (!(yield* encryptionAvailable)) {
-      return Option.none<string>();
+      return yield* new DesktopConnectionCatalogStoreProtectionError({
+        operation: "check-encryption-availability",
+        catalogPath,
+        cause: new Error("Secure storage is temporarily unavailable."),
+      });
     }
+  });
+
+  const migrateLegacyCatalog = Effect.gen(function* () {
     const records = yield* savedEnvironments.getRegistry.pipe(
       Effect.mapError(
         (cause) =>
@@ -534,6 +534,7 @@ export const make = Effect.gen(function* () {
     if (records.length === 0) {
       return Option.none<string>();
     }
+    yield* requireEncryption;
     const catalog = yield* migrateSavedEnvironmentRecords(records, savedEnvironments, catalogPath);
     const encoded = yield* encodeRuntimeConnectionCatalogDocumentJson(catalog).pipe(
       Effect.mapError(
@@ -564,16 +565,14 @@ export const make = Effect.gen(function* () {
       if (Option.isNone(document)) {
         return yield* migrateLegacyCatalog;
       }
-      if (!(yield* encryptionAvailable)) {
-        return Option.none<string>();
-      }
+      yield* requireEncryption;
       return yield* decryptDocument(document.value);
     }).pipe(Effect.withSpan("desktop.connectionCatalogStore.get")),
     set: Effect.fn("desktop.connectionCatalogStore.set")(function* (catalog) {
       if (!(yield* encryptionAvailable)) {
         return false;
       }
-      yield* keepUnreadableCatalog;
+      yield* verifyExistingCatalog;
       yield* writeCatalog(catalog);
       return true;
     }),

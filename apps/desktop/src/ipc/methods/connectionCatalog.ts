@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Electron from "electron";
 
@@ -14,7 +15,16 @@ export const getConnectionCatalog = DesktopIpc.makeIpcMethod({
   result: Schema.NullOr(Schema.String),
   handler: Effect.fn("desktop.ipc.connectionCatalog.get")(function* () {
     const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
-    return Option.getOrNull(yield* store.get);
+    // On login the OS keyring can become ready after the renderer. Never retry a save.
+    return Option.getOrNull(
+      yield* store.get.pipe(
+        Effect.retry({
+          while: (error) => error._tag === "DesktopConnectionCatalogStoreProtectionError",
+          schedule: Schedule.exponential("250 millis"),
+          times: 4,
+        }),
+      ),
+    );
   }),
 });
 

@@ -12,6 +12,8 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { afterEach, vi } from "vite-plus/test";
 import {
@@ -24,6 +26,7 @@ import {
   canReuseCachedPlatformRegistration,
   isRejectedSecondaryBootstrap,
   nextRejectedSecondaryBootstrap,
+  networkStatusChanges,
   prepareDesktopSshEnvironment,
   provisionDesktopSshEnvironment,
   resolveDesktopPrimaryBearerToken,
@@ -59,6 +62,35 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+
+it.effect("recovers a missed online event on resume without replaying unchanged wakeups", () =>
+  Effect.gen(function* () {
+    const browser = new EventTarget();
+    const network = { onLine: false };
+    vi.stubGlobal("window", browser);
+    vi.stubGlobal("navigator", network);
+    const wakeups = yield* Queue.unbounded<"application-active-long" | "application-focused">();
+    const observed: string[] = [];
+    yield* networkStatusChanges(Stream.fromQueue(wakeups)).pipe(
+      Stream.take(3),
+      Stream.runForEach((status) =>
+        Effect.gen(function* () {
+          observed.push(status);
+          if (observed.length === 1) {
+            network.onLine = true; // no online event was delivered during sleep
+            yield* Queue.offer(wakeups, "application-active-long");
+          } else if (observed.length === 2) {
+            browser.dispatchEvent(new Event("online"));
+            yield* Queue.offer(wakeups, "application-focused");
+            network.onLine = false;
+            browser.dispatchEvent(new Event("offline"));
+          }
+        }),
+      ),
+    );
+    expect(observed).toEqual(["offline", "online", "offline"]);
+  }),
+);
 
 function makeBridge(
   calls: string[],

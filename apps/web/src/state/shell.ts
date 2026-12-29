@@ -139,6 +139,38 @@ export const allEnvironmentProjectSnapshotsReadyAtom =
     requiresPrimaryEnvironment: expectsPrimaryEnvironment(),
   });
 
+// A settled connection attempt can unblock navigation to other machines, but neither
+// an offline environment nor a cached empty snapshot proves there are no projects.
+export const workspaceRecoveryAtom = Atom.make((get) => {
+  if (AsyncResult.isFailure(get(environmentCatalog.catalogAtom))) return "catalog-error";
+  const catalog = get(environmentCatalog.catalogValueAtom);
+  if (!catalog.isReady || !catalogHasExpectedPrimary(catalog, expectsPrimaryEnvironment())) {
+    return "loading";
+  }
+  let enabled = false;
+  let loading = false;
+  for (const [id, entry] of catalog.entries) {
+    if (!entry.enabled) continue;
+    enabled = true;
+    if (entry.unsupportedReason !== undefined) return "unavailable";
+    const shell = get(environmentShell.stateValueAtom(id));
+    if (shell.status === "live" && Option.isSome(shell.snapshot)) continue;
+    const state = get(environmentCatalog.stateAtom(id));
+    const { phase } = AsyncResult.getOrElse(state, () => AVAILABLE_CONNECTION_STATE);
+    if (
+      AsyncResult.isFailure(state) ||
+      Option.isSome(shell.error) ||
+      phase === "offline" ||
+      phase === "blocked" ||
+      phase === "backoff"
+    )
+      return "unavailable";
+    loading = true;
+  }
+  if (!enabled) return "disconnected";
+  return loading ? "loading" : null;
+}).pipe(Atom.withLabel("web-workspace-recovery"));
+
 /** Hosted clients and desktops with the local environment disabled never discover a primary. */
 export function expectsPrimaryEnvironment(): boolean {
   return !isHostedStaticApp() && !isLocalEnvironmentDisabled();

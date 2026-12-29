@@ -650,7 +650,11 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     }
     const raw = yield* backend.read;
     let catalog = EMPTY_CONNECTION_CATALOG_DOCUMENT;
-    if (raw !== null && raw.trim() !== "") {
+    if (raw !== null && backend.quarantine === undefined) {
+      // Desktop owns its encrypted catalog. An incompatible or interrupted read must
+      // never seed an empty registry or trigger a write over the saved connections.
+      catalog = yield* decodeCatalog(raw);
+    } else if (raw !== null && raw.trim() !== "") {
       catalog = yield* decodeCatalog(raw).pipe(
         Effect.catch((error) =>
           Effect.gen(function* () {

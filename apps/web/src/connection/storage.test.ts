@@ -1,4 +1,5 @@
 import {
+  BearerConnectionTarget,
   ConnectionTransientError,
   PrimaryConnectionTarget,
 } from "@t3tools/client-runtime/connection";
@@ -47,6 +48,39 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       expect(writes).toHaveLength(1);
       expect(decodeCatalog(writes[0]!)).toEqual(emptyCatalog);
     }),
+  );
+
+  it.effect(
+    "never replaces an unreadable desktop registry and recovers its exact routes on reread",
+    () =>
+      Effect.gen(function* () {
+        const remote = EnvironmentId.make("saved-worker");
+        const original = {
+          ...emptyCatalog,
+          targets: [
+            new BearerConnectionTarget({
+              environmentId: remote,
+              label: "Existing workspace",
+              connectionId: "bearer:saved-worker",
+            }),
+          ],
+          pinnedEnvironmentIds: [remote],
+        };
+        let raw = "";
+        const writes: string[] = [];
+        const store = yield* ConnectionStorage.makeCatalogStore({
+          read: Effect.sync(() => raw),
+          write: (value) => Effect.sync(() => writes.push(value)),
+        });
+        for (const damaged of ["", "{", '{"schemaVersion":999}']) {
+          raw = damaged;
+          yield* Effect.flip(store.read);
+          yield* Effect.flip(store.update(() => emptyCatalog));
+        }
+        expect(writes).toEqual([]);
+        raw = encodeCatalog(original);
+        expect(yield* store.read).toEqual(original);
+      }),
   );
 
   it.effect("does not hide catalog read failures", () =>
