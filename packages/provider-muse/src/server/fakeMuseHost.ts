@@ -188,6 +188,7 @@ export const makeFakeMuse = Effect.fn("FakeMuse.make")(function* (options: FakeM
     holdClose: (gate: Promise<void>) => {
       closeGate = gate;
     },
+    closeConnection: () => Effect.sync(() => closed.resolve()),
     disconnect: (exit: ProcessExit = { code: 1, signal: null }) =>
       Effect.sync(() => {
         closed.resolve();

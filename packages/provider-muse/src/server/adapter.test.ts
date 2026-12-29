@@ -573,6 +573,113 @@ describe("MuseAdapter", () => {
       }).pipe(Effect.provide(MUSE_TEST_LAYER)),
   );
 
+  it.effect("does not replay an admitted request whose acknowledgement was lost", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeMuse();
+      const { harness, thread } = yield* openMuse(fake);
+      const admission = pendingPromise<Record<string, unknown>>();
+      fake.queueResponse("turn/start", admission.promise);
+      const starting = yield* thread.startTurn("ambiguous").pipe(Effect.exit, Effect.forkScoped);
+      yield* fake.takeCall("turn/start");
+      admission.reject(new Error("pipe closed"));
+      yield* fake.closeConnection();
+      yield* fake.disconnect({ code: 3, signal: null });
+      const result = yield* Fiber.join(starting);
+      assert.strictEqual(result._tag, "Failure");
+      yield* harness.awaitStreamExit();
+      assert.lengthOf(harness.terminals(), 1);
+      assert.strictEqual(harness.terminals()[0]?.threadDisposition, "broken");
+      assert.strictEqual(harness.terminals()[0]?.failure?.code, "muse_process_exit_3");
+      assert.lengthOf(
+        fake.calls.filter((call) => call.method === "turn/start"),
+        1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(MUSE_TEST_LAYER)),
+  );
+
+  it.effect("keeps the completed terminal queued just before EOF", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeMuse();
+      const { harness, thread } = yield* openMuse(fake);
+      const { turn, nativeId } = yield* startTurn(thread, fake);
+      yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+      yield* fake.disconnect();
+      yield* harness.awaitEventOf(
+        "provider_session.updated",
+        (event) => event.providerSession.status === "error",
+      );
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+      assert.lengthOf(harness.terminals(), 1);
+    }).pipe(Effect.scoped, Effect.provide(MUSE_TEST_LAYER)),
+  );
+
+  it.effect("records the process signal when the Muse pipe closes first", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeMuse();
+      const { harness, thread } = yield* openMuse(fake);
+      const { turn } = yield* startTurn(thread, fake);
+      yield* fake.closeConnection();
+      yield* TestClock.adjust("25 millis");
+      yield* fake.disconnect({ code: null, signal: "SIGKILL" });
+      const terminal = yield* turn.awaitTerminal();
+      assert.strictEqual(terminal.failure?.code, "muse_process_signal");
+      assert.include(terminal.failure?.message, "SIGKILL");
+      yield* harness.awaitStreamExit();
+      assert.lengthOf(harness.terminals(), 1);
+      assert.lengthOf(
+        fake.calls.filter((call) => call.method === "turn/start"),
+        1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(MUSE_TEST_LAYER)),
+  );
+
+  it.effect("does not offer a prompt after its host died while recording delivery", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeMuse();
+      const { harness, thread } = yield* openMuse(fake);
+      const offer = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const pending = yield* thread
+        .startTurn("held offer", {
+          onPromptOffer: Deferred.succeed(offer, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+          ),
+        })
+        .pipe(Effect.exit, Effect.forkScoped);
+      yield* Deferred.await(offer);
+      yield* fake.disconnect();
+      yield* harness.awaitStreamExit();
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(pending);
+      assert.lengthOf(
+        fake.calls.filter((call) => call.method === "turn/start"),
+        0,
+      );
+      assert.strictEqual(result._tag, "Failure");
+      assert.lengthOf(harness.terminals(), 1);
+    }).pipe(Effect.scoped, Effect.provide(MUSE_TEST_LAYER)),
+  );
+
+  it.effect("reports a lost Muse pipe without inventing a process exit or replaying", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeMuse();
+      const { harness, thread } = yield* openMuse(fake);
+      const { turn } = yield* startTurn(thread, fake);
+      yield* fake.closeConnection();
+      yield* TestClock.adjust("150 millis");
+      const terminal = yield* turn.awaitTerminal();
+      assert.strictEqual(terminal.failure?.code, "muse_connection_closed");
+      assert.strictEqual(terminal.failure?.retryable, null);
+      yield* fake.disconnect();
+      yield* harness.awaitStreamExit();
+      assert.lengthOf(harness.terminals(), 1);
+      assert.lengthOf(
+        fake.calls.filter((call) => call.method === "turn/start"),
+        1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(MUSE_TEST_LAYER)),
+  );
+
   it.effect("settles an active turn once when both the connection and host exit unexpectedly", () =>
     Effect.gen(function* () {
       const fake = yield* makeMuse();
