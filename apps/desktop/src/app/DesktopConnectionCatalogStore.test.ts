@@ -7,6 +7,7 @@ import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts/ipc";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as FileSystem from "effect/FileSystem";
+import * as PlatformError from "effect/PlatformError";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -249,7 +250,7 @@ describe("DesktopConnectionCatalogStore", () => {
     ),
   );
 
-  it.effect("preserves a catalog encrypted with a lost key and starts a fresh one", () =>
+  it.effect("keeps the original through a locked keyring, concurrent reads and a failed save", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -266,8 +267,19 @@ describe("DesktopConnectionCatalogStore", () => {
       const original = yield* fileSystem.readFileString(catalogPath);
       yield* Ref.set(key, "regenerated-key");
 
-      const results = yield* Effect.all([store.get, store.get], { concurrency: "unbounded" });
-      assert.deepStrictEqual(results, [Option.none(), Option.none()]);
+      const locked = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore.pipe(
+        Effect.provide(layerFor(baseDir, false)),
+      );
+      assert.equal(
+        (yield* Effect.flip(locked.get))._tag,
+        "DesktopConnectionCatalogStoreProtectionError",
+      );
+      assert.isFalse(yield* locked.set(emptyCatalog));
+      const results = yield* Effect.all([Effect.flip(store.get), Effect.flip(store.get)], {
+        concurrency: "unbounded",
+      });
+      for (const error of results)
+        assert.equal(error._tag, "DesktopConnectionCatalogStoreProtectionError");
       const findBackups = Effect.gen(function* () {
         const backups: Array<string> = [];
         for (const name of yield* fileSystem.readDirectory(stateDir)) {
@@ -283,26 +295,53 @@ describe("DesktopConnectionCatalogStore", () => {
       });
       assert.equal((yield* findBackups).length, 1);
 
-      const fresh = '{"schemaVersion":1,"targets":[],"profiles":[]}';
-      assert.isTrue(yield* store.set(fresh));
-      assert.deepStrictEqual(yield* store.get, Option.some(fresh));
+      assert.equal(
+        (yield* Effect.flip(store.set(emptyCatalog)))._tag,
+        "DesktopConnectionCatalogStoreProtectionError",
+      );
+      assert.equal(yield* fileSystem.readFileString(catalogPath), original);
+      yield* Ref.set(key, "original-key");
+      const reopened = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore.pipe(
+        Effect.provide(layerFor(baseDir, true, key)),
+      );
+      assert.deepStrictEqual(yield* reopened.get, Option.some('{"schemaVersion":1,"targets":[]}'));
       assert.equal((yield* findBackups).length, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  const savedFilesHolding = Effect.fn(function* (stateDir: string, contents: string) {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const kept: string[] = [];
-    for (const name of yield* fileSystem.readDirectory(stateDir)) {
-      const file = path.join(stateDir, name);
-      if ((yield* fileSystem.stat(file)).type !== "File") continue;
-      if ((yield* fileSystem.readFileString(file)) === contents) kept.push(name);
-    }
-    return kept;
-  });
+  it.effect("preserves a saved catalog when a relaunch has no room for a temporary file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped();
+      const open = (layer: Layer.Layer<FileSystem.FileSystem>) =>
+        DesktopConnectionCatalogStore.DesktopConnectionCatalogStore.pipe(
+          Effect.provide(layerFor(baseDir, true, null, layer)),
+        );
+      const store = yield* open(NodeServices.layer);
+      assert.isTrue(yield* store.set(emptyCatalog));
+      const full = yield* open(
+        Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          writeFileString: (path) =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "Unknown",
+                module: "FileSystem",
+                method: "writeFileString",
+                pathOrDescriptor: path,
+                description: "ENOSPC",
+              }),
+            ),
+        }),
+      );
+      const error = yield* Effect.flip(full.set("{}"));
+      assert.equal(error.operation, "write-temporary-file");
+      const reopened = yield* open(NodeServices.layer);
+      assert.deepStrictEqual(yield* reopened.get, Option.some(emptyCatalog));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
-  it.effect("keeps a catalog this build cannot decode when the next save replaces it", () =>
+  it.effect("rejects a stale save over a catalog this build cannot decode", () =>
     withStore(
       Effect.gen(function* () {
         const path = yield* Path.Path;
@@ -318,9 +357,9 @@ describe("DesktopConnectionCatalogStore", () => {
         const original = yield* fileSystem.readFileString(catalogPath);
 
         yield* store.get;
-        assert.isTrue(yield* store.set(emptyCatalog));
-
-        assert.isNotEmpty(yield* savedFilesHolding(environment.stateDir, original));
+        const failure = yield* Effect.flip(store.set(emptyCatalog));
+        assert.equal(failure.operation, "verify-existing-catalog");
+        assert.equal(yield* fileSystem.readFileString(catalogPath), original);
       }),
     ),
   );

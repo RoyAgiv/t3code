@@ -79,25 +79,33 @@ function currentNetworkStatus(): "unknown" | "offline" | "online" {
   return navigator.onLine ? "online" : "offline";
 }
 
-const layerConnectivity = Connectivity.layer({
-  status: Effect.sync(currentNetworkStatus),
-  changes: Stream.callback((queue) =>
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        const online = () => Queue.offerUnsafe(queue, "online");
-        const offline = () => Queue.offerUnsafe(queue, "offline");
-        window.addEventListener("online", online);
-        window.addEventListener("offline", offline);
-        return { online, offline };
-      }),
-      ({ online, offline }) =>
+// A sleeping renderer can miss the online event. A supervisor parked offline only
+// reconnects after its network state changes, even if the page itself has resumed.
+export function networkStatusChanges(wakeups: Stream.Stream<Wakeups.ConnectionWakeup>) {
+  return Stream.callback<ReturnType<typeof currentNetworkStatus>>((queue) =>
+    Effect.gen(function* () {
+      const refresh = () => Queue.offerUnsafe(queue, currentNetworkStatus());
+      yield* Effect.acquireRelease(
         Effect.sync(() => {
-          window.removeEventListener("online", online);
-          window.removeEventListener("offline", offline);
+          window.addEventListener("online", refresh);
+          window.addEventListener("offline", refresh);
         }),
-    ).pipe(Effect.asVoid),
-  ),
-});
+        () =>
+          Effect.sync(() => {
+            window.removeEventListener("online", refresh);
+            window.removeEventListener("offline", refresh);
+          }),
+      );
+      // Close the gap between the initial status read and subscription.
+      refresh();
+      yield* wakeups.pipe(
+        Stream.filter((reason) => reason !== "credentials-changed"),
+        Stream.runForEach(() => Effect.sync(refresh)),
+        Effect.forkScoped,
+      );
+    }),
+  ).pipe(Stream.changes);
+}
 
 interface NetworkInformationLike extends EventTarget {
   readonly type?: string;
@@ -184,6 +192,18 @@ const layerWakeups = Layer.effect(
     Effect.map((changes) => ({ changes })),
   ),
 );
+
+const layerConnectivity = Layer.effect(
+  Connectivity.Connectivity,
+  Wakeups.ConnectionWakeups.pipe(
+    Effect.map(({ changes }) =>
+      Connectivity.Connectivity.of({
+        status: Effect.sync(currentNetworkStatus),
+        changes: networkStatusChanges(changes),
+      }),
+    ),
+  ),
+).pipe(Layer.provide(layerWakeups));
 
 export function currentClientMetadata() {
   return clientPresentationMetadata({
