@@ -5,6 +5,7 @@ import {
   type ResourceMonitorEvent,
   type ResourceMonitorExternalProcess,
   type ResourceMonitorHelloEvent,
+  type ResourceMonitorMemoryPressureEvent,
   type ResourceMonitorProcessTableEntry,
   type ResourceMonitorSnapshotEvent,
   type ResourceTelemetrySourceStatus,
@@ -37,6 +38,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ResourceMonitorBinary from "./ResourceMonitorBinary.ts";
 import * as ServerConfig from "../config.ts";
 import { subscribeBeforeSnapshotWithoutMutex } from "../utils/subscribeBeforeSnapshot.ts";
+
+type MemoryPressure = Pick<ResourceMonitorMemoryPressureEvent, "level" | "swap">;
 
 const SAMPLE_INTERVAL_MS = 1_000;
 // The sidecar treats 0 as "sample only on request".
@@ -211,8 +214,8 @@ export class NativeTelemetryClient extends Context.Service<
       ReadonlyArray<ResourceMonitorProcessTableEntry>,
       NativeTelemetryClientError
     >;
-    /** macOS pressure level (1, 2 or 4), or null where the sidecar cannot read it. */
-    readonly memoryPressureLevel: Effect.Effect<number | null, NativeTelemetryClientError>;
+    /** macOS pressure level and swap headroom from the same sidecar request. */
+    readonly memoryPressure: Effect.Effect<MemoryPressure, NativeTelemetryClientError>;
     readonly retry: Effect.Effect<boolean>;
     readonly health: Effect.Effect<NativeTelemetryClientHealth>;
     readonly subscribeHealth: Effect.Effect<
@@ -555,7 +558,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     >(),
   );
   const pendingPressureLevels = yield* Ref.make(
-    new Map<string, Deferred.Deferred<number | null, NativeTelemetryClientError>>(),
+    new Map<string, Deferred.Deferred<MemoryPressure, NativeTelemetryClientError>>(),
   );
   const pendingHistories = yield* Ref.make(new Map<string, PendingHistoryRequest>());
   const historyRing = yield* Ref.make(emptyHistoryRing(-1, "gap", 0));
@@ -694,7 +697,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
           Effect.flatMap(
             Option.match({
               onNone: () => Effect.void,
-              onSome: (deferred) => Deferred.succeed(deferred, event.level),
+              onSome: (deferred) => Deferred.succeed(deferred, event),
             }),
           ),
           Effect.asVoid,
@@ -1276,7 +1279,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     );
   });
 
-  const memoryPressureLevel: NativeTelemetryClient["Service"]["memoryPressureLevel"] = Effect.gen(
+  const memoryPressure: NativeTelemetryClient["Service"]["memoryPressure"] = Effect.gen(
     function* () {
       const current = yield* Ref.get(state);
       if (!canCommandNativeTelemetrySidecar(current.status, Option.isSome(current.handle))) {
@@ -1291,7 +1294,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
             (cause) => new NativeTelemetryCommandFailed({ operation: "createRequestId", cause }),
           ),
         );
-      const deferred = yield* Deferred.make<number | null, NativeTelemetryClientError>();
+      const deferred = yield* Deferred.make<MemoryPressure, NativeTelemetryClientError>();
       yield* Ref.update(pendingPressureLevels, (pending) =>
         new Map(pending).set(requestId, deferred),
       );
@@ -1347,7 +1350,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     processTable: processTable("basic"),
     processIdentities: processTable("identities"),
     processFootprints: processTable("footprints"),
-    memoryPressureLevel,
+    memoryPressure,
     retry: Ref.get(state).pipe(
       Effect.flatMap((current) =>
         !canRequestNativeTelemetryRetry(current.status, Option.isSome(current.handle))
@@ -1411,7 +1414,7 @@ export const layerTest = (
           reason: "No resource monitor process table was configured for this test.",
         }),
       ),
-      memoryPressureLevel: Effect.succeed(null),
+      memoryPressure: Effect.succeed({ level: null }),
       retry: Effect.succeed(false),
       health,
       subscribeHealth:

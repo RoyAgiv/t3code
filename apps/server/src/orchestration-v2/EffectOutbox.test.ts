@@ -12,6 +12,9 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { CALM_HOST_PRESSURE } from "@t3tools/contracts/resourceTelemetry";
+import * as Clock from "effect/Clock";
+import * as Stream from "effect/Stream";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -25,6 +28,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 
+import { makeDarwinLaunchAdmission } from "../resourceTelemetry/DarwinLaunchAdmission.ts";
+import { HostResources } from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -898,6 +903,132 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
           ),
         );
       }),
+  );
+
+  it.effect.each([{ boot: "healthy" }, { boot: "pressured" }])(
+    "keeps pressure-held launches unclaimed across a $boot worker replacement, then drains once",
+    ({ boot }) =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const commandId = CommandId.make("command:pressure");
+        const rows = Array.from({ length: 54 }, (_, i) => ({
+          id: "effect:pressure:" + i,
+          commandId,
+          threadId: ThreadId.make("thread:pressure:" + i),
+          request:
+            i === 0
+              ? {
+                  type: "provider-runtime.continue" as const,
+                  sourceRunId: RunId.make("run:pressure:continue"),
+                }
+              : { type: "provider-turn.start" as const, runId: RunId.make("run:pressure:" + i) },
+        }));
+        const title = {
+          id: "effect:pressure:title",
+          commandId,
+          threadId: rows[0]!.threadId,
+          request: {
+            type: "thread-title.generate" as const,
+            kind: { type: "regenerate" as const },
+          },
+        };
+        const control = {
+          id: "effect:pressure:control",
+          commandId,
+          threadId: ThreadId.make("thread:pressure:control"),
+          request: {
+            type: "provider-turn.interrupt" as const,
+            providerSessionId: ProviderSessionId.make("provider-session:pressure"),
+            providerThreadId: ProviderThreadId.make("provider-thread:pressure"),
+            providerTurnId: ProviderTurnId.make("provider-turn:pressure"),
+          },
+        };
+        const seen: string[] = [];
+        const executions = yield* Queue.unbounded<string>();
+        let claims = 0;
+        const layerWorker = makeWorkerLayer(
+          "pressure-worker",
+          {
+            ...outbox,
+            claimNext: (input) => {
+              if (input.lane === "turns" || input.lane === "titles") claims++;
+              return outbox.claimNext(input);
+            },
+          },
+          (row) => Queue.offer(executions, row.id).pipe(Effect.asVoid),
+        );
+        const start = Effect.gen(function* () {
+          const admission = makeDarwinLaunchAdmission();
+          yield* EffectWorker.runDaemon.pipe(
+            Effect.provideService(HostResources, {
+              admission,
+              read: Effect.never,
+              readPressure: Effect.succeed(CALM_HOST_PRESSURE),
+              pressure: Stream.never,
+            }),
+            Effect.provide(layerWorker),
+            Effect.forkScoped,
+          );
+          return admission;
+        });
+        const GiB = 1024 ** 3;
+        const hot = { level: null, loadPerCpu: 121 / 8, diskFreeBytes: 6.9 * GiB, swap: undefined };
+        yield* outbox.enqueue([...rows, title, control]);
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const gate = yield* start;
+            yield* gate.observe({ ...hot, at: yield* Clock.currentTimeMillis });
+            yield* outbox.awaitSettled(control.id);
+            yield* TestClock.adjust("1 minute");
+            yield* gate.observe({
+              ...hot,
+              loadPerCpu: 593 / 8,
+              diskFreeBytes: 6.4 * GiB,
+              at: yield* Clock.currentTimeMillis,
+            });
+            seen.push(yield* Queue.take(executions));
+            assert.deepEqual(seen, [control.id]);
+            assert.equal(claims, 0);
+            const pending = (yield* outbox.listByCommandId(commandId)).filter(
+              (e) => e.status === "pending",
+            );
+            assert.equal(pending.length, 55);
+            assert.isTrue(pending.every((row) => row.attemptCount === 0));
+          }),
+        );
+        const cancelled = rows.pop()!;
+        yield* outbox.cancelUnsettled({
+          threadId: cancelled.threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "user stopped",
+        });
+        const gate = yield* start;
+        const pressured = boot === "pressured";
+        if (pressured) yield* gate.observe({ ...hot, at: yield* Clock.currentTimeMillis });
+        for (const count of [...(pressured ? [0] : []), 1, 3, 7, 15, 31, 54]) {
+          yield* TestClock.adjust("5 seconds");
+          yield* gate.observe({
+            ...hot,
+            level: 1,
+            loadPerCpu: 0.5,
+            at: yield* Clock.currentTimeMillis,
+          });
+          const batch = count + 1 - seen.length;
+          if (batch > 0) seen.push(...(yield* Queue.takeN(executions, batch)));
+          yield* Effect.forEach(seen, (id) => outbox.awaitSettled(id));
+          yield* TestClock.adjust(0);
+          assert.equal(yield* Queue.size(executions), 0);
+          assert.equal(seen.length, count + 1);
+          if (pressured && count < 54) assert.isFalse(seen.includes(title.id));
+        }
+        assert.deepEqual(
+          seen.toSorted(),
+          [...rows, title, control].map((row) => row.id).toSorted(),
+        );
+        for (const row of yield* outbox.listByCommandId(commandId)) {
+          assert.equal(row.attemptCount, row.id === cancelled.id ? 0 : 1);
+        }
+      }).pipe(Effect.provide(layerIsolatedOutbox)),
   );
 
   it.effect("runs control effects immediately when every turn slot and hard permit is wedged", () =>

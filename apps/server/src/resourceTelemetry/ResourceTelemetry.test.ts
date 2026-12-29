@@ -257,6 +257,42 @@ describe("ResourceTelemetry", () => {
       return { layerClient, emit };
     });
 
+  it.effect("reads swap from a pressure reply while accepting older monitors without it", () =>
+    Effect.gen(function* () {
+      const swap = { freeBytes: 1024 ** 2, usedBytes: 5 * 1024 ** 3 };
+      let replies = 0;
+      const { layerClient, emit } = yield* makeMockNativeTelemetryLayer(
+        "t3code-native-swap-",
+        (command): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            if (command.type === "memoryPressure" && typeof command.requestId === "string") {
+              yield* emit({
+                version: 3,
+                type: "memoryPressure",
+                requestId: command.requestId,
+                level: 2,
+                ...(replies++ === 0 ? { swap } : {}),
+              });
+            }
+          }),
+      );
+      yield* Effect.gen(function* () {
+        const client = yield* NativeTelemetryClient.NativeTelemetryClient;
+        const health = yield* client.subscribeHealth;
+        yield* emit(TEST_HELLO_EVENT);
+        yield* health.changes.pipe(
+          Stream.filter((value) => value.status === "healthy"),
+          Stream.runHead,
+        );
+        expect((yield* client.memoryPressure).swap).toEqual(swap);
+        const legacy = yield* client.memoryPressure;
+        expect(legacy.level).toBe(2);
+        expect(legacy.swap).toBeUndefined();
+        expect(replies).toBe(2);
+      }).pipe(Effect.provide(layerClient));
+    }),
+  );
+
   it.effect(
     "serves contiguous streamed snapshots from NativeTelemetryClient cache without sidecar replays",
     () =>

@@ -139,6 +139,7 @@ function transition(
 }
 
 export interface LaunchSlot {
+  readonly hostReady?: Effect.Effect<void>;
   readonly release: Effect.Effect<unknown>;
   readonly capacity: number;
   readonly setResendWaiting?: (waiting: boolean) => Effect.Effect<void, EffectOutboxError>;

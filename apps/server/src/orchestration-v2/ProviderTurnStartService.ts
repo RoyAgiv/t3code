@@ -4088,6 +4088,8 @@ export const layer: Layer.Layer<
           const admissionValid = admission?.valid;
           let policyPaths: ReadonlyArray<string> = [];
           const withLease = Effect.gen(function* () {
+            // A parked launch can wake during host pressure. Wait outside the checkout lease.
+            if (input.launchSlot?.hostReady) yield* input.launchSlot.hostReady;
             const project =
               thread.worktreePath === null
                 ? yield* projects
