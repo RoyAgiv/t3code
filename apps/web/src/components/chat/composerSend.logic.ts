@@ -115,9 +115,7 @@ export function automaticWorkersSendWarning(resolve: MessageResolver = mSource, 
   return {
     title: resolve(msg("No automatic worker is available")),
     description: resolve(
-      msg(
-        "Your message was not sent. Your draft is saved. Choose My MacBook if available, or try Workers again later.",
-      ),
+      msg("Your message was not sent. Your draft is saved. Try Linux Ingress again later."),
     ),
   };
 }

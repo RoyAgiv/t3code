@@ -372,7 +372,7 @@ const dispatch = Effect.fnUntraced(function* (command: OrchestrationV2Command) {
 
 // The socket can close after the server accepted the frame but before it answered.
 // The server replays an accepted commandId from its receipt, so the same command
-// waits out reconnect backoff until the supervisor stops trying. The resend cap
+// waits through bounded reconnect backoff. The resend cap
 // stops a frame that kills the socket from looping.
 const MAX_LOST_TRANSPORT_RESENDS = 2;
 
@@ -421,18 +421,23 @@ const resendAfterSocketLoss = Effect.fn("EnvironmentCommands.resendAfterSocketLo
     if (Exit.isSuccess(exit)) return exit.value;
     if (!isLostTransportCause(exit.cause) || resends >= MAX_LOST_TRANSPORT_RESENDS)
       return yield* exit;
-    const replacement = yield* nextSession(supervisor, attemptSession);
+    // A supervisor can stay in backoff indefinitely. Return the original
+    // transport failure (and its uncertain outcome), never a fresh command.
+    const replacement = yield* nextSession(supervisor, attemptSession).pipe(
+      Effect.timeoutOrElse({ duration: "3 minutes", orElse: () => Effect.succeedNone }),
+    );
     if (Option.isNone(replacement)) return yield* exit;
   }
 });
 export { resendAfterSocketLoss };
 
-const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(function* (
-  command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
-  resend: boolean,
-) {
+const sendWithConfirmation = Effect.fn("EnvironmentCommands.sendWithConfirmation")(function* <
+  A,
+  E,
+  R,
+>(request: Effect.Effect<A, E, R>, resend: boolean) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-  const attempt = dispatch(command).pipe(
+  const attempt = request.pipe(
     Effect.timeoutOrElse({
       duration: MESSAGE_DISPATCH_TIMEOUT,
       orElse: () =>
@@ -449,6 +454,11 @@ const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(functio
   );
   return yield* resend ? resendAfterSocketLoss(attempt) : attempt;
 });
+
+const dispatchMessage = (
+  command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
+  resend: boolean,
+) => sendWithConfirmation(dispatch(command), resend);
 
 const getProjection = (
   threadId: ThreadId,
@@ -964,7 +974,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         attachments,
       },
     });
-    return yield* resend ? resendAfterSocketLoss(launch) : launch;
+    return yield* sendWithConfirmation(launch, resend);
   }
 
   const requestedMode = input.dispatchMode ?? "auto";

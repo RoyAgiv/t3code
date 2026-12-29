@@ -309,7 +309,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       if (!isExplicitMacBook) {
         toastManager.add({
           type: "warning",
-          title: m(msg("MacBook unavailable")),
+          title: m(msg("Local unavailable")),
           description: m(msg("Your message was not sent and your draft is unchanged.")),
         });
         return Promise.resolve(false);
@@ -598,23 +598,21 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     });
   };
   const onAutoEnvironmentStable = useStableCallback(onAutoEnvironment);
-  const autoEnvironmentLabel = automaticEnvironment
-    ? ownerPlacementPolicy
-      ? !needsLoadBalancing
-        ? gt`Workers`
-        : loadBalancing.pending
-          ? gt`Checking workers…`
-          : loadBalancing.failed
-            ? gt`Workers unavailable`
-            : gt`Workers`
+  // Preserve the selected destination even when attachments or a checkout
+  // suppress the legacy auto-balancer. Eligibility is checked on Send.
+  const autoEnvironmentLabel = ownerPlacementPolicy
+    ? draftId && !draftThread?.promotedTo && draftThread?.environmentSelection !== "manual"
+      ? gt`Linux Ingress`
+      : undefined
+    : !automaticEnvironment
+      ? undefined
       : !needsLoadBalancing
         ? gt`Auto balance`
         : loadBalancing.pending
           ? gt`Checking machines…`
           : loadBalancing.failed
             ? gt`Auto balance unavailable`
-            : gt`Auto balance`
-    : undefined;
+            : gt`Auto balance`;
 
   const onEnvironmentChange = (nextEnvironmentId: EnvironmentId) => {
     if (envLocked || !draftId || sendInFlightRef.current) return;

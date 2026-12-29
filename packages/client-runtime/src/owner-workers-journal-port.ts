@@ -12,7 +12,38 @@ import {
   type OwnerWorkersJournalIntent,
   type OwnerWorkersJournalReady,
 } from "@t3tools/contracts/ownerWorkersJournal";
-import type { OwnerWorkersClientPort } from "./owner-workers-client.ts";
+import {
+  ownerWorkersProfile,
+  registerOwnerWorkersPort,
+  type OwnerWorkersClientPort,
+  type OwnerWorkersProfile,
+} from "./owner-workers-client.ts";
+
+/** The authenticated owner session supplies both the connection and its profile.
+ * Lock the composer synchronously, even if readiness stalls or the app upgraded
+ * to a different protocol. A late connect or teardown cannot replace a newer session.
+ */
+export async function bindOwnerWorkersSession(
+  connection: OwnerWorkersCanonicalConnection,
+  profile: OwnerWorkersProfile,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted) return false;
+  registerOwnerWorkersPort(null, profile);
+  let installed = ownerWorkersProfile();
+  const disconnect = () => {
+    if (installed === ownerWorkersProfile()) registerOwnerWorkersPort(null);
+  };
+  signal.addEventListener("abort", disconnect, { once: true });
+  const port = await createCanonicalOwnerWorkersPort(connection);
+  if (!port || !installed || signal.aborted || installed !== ownerWorkersProfile()) {
+    signal.removeEventListener("abort", disconnect);
+    return false;
+  }
+  registerOwnerWorkersPort(port, installed);
+  installed = ownerWorkersProfile();
+  return true;
+}
 
 const decodeIntent = Schema.decodeUnknownSync(OrchestrationV2CreateWorkersInput);
 const decodeOutcome = Schema.decodeUnknownSync(OrchestrationV2WorkersOutcome);
@@ -216,6 +247,7 @@ export async function createCanonicalOwnerWorkersPort(
   async function command(
     input: OrchestrationV2CreateWorkersInput,
     operation: "createWorkers" | "workerReceipt",
+    canDispatch?: () => boolean,
   ): Promise<OrchestrationV2WorkersOutcome> {
     const unknown = (): OrchestrationV2WorkersOutcome => ({
       status: "uncertain",
@@ -228,7 +260,19 @@ export async function createCanonicalOwnerWorkersPort(
       if (!intent) return unknown();
       const saved = await readIntent(draftId);
       if (!saved || !same(saved.intent, intent) || !(await checkReady())) return unknown();
-      const raw = snapshot(await connection![operation](snapshot(intent)));
+      if (canDispatch && !canDispatch()) return unknown();
+      let raw: OrchestrationV2WorkersOutcome;
+      try {
+        raw = snapshot(await connection![operation](snapshot(intent)));
+      } catch {
+        // Only a lost create reply warrants a read. Revalidate the original
+        // journal and session. Never replay the write or infer absence.
+        if (operation !== "createWorkers" || (canDispatch && !canDispatch())) return unknown();
+        const receipt = await command(intent, "workerReceipt", canDispatch);
+        return receipt.status === "accepted" || receipt.status === "uncertain"
+          ? receipt
+          : unknown();
+      }
       if (!(await current())) return unknown();
       const decoded = decodeOutcome(raw);
       const id = decoded.status === "accepted" ? decoded.receipt.commandId : decoded.commandId;
@@ -273,7 +317,7 @@ export async function createCanonicalOwnerWorkersPort(
         (response.state === "stored" || response.state === "existing")
       );
     },
-    createWorkers: (intent) => command(intent, "createWorkers"),
+    createWorkers: (intent, canDispatch) => command(intent, "createWorkers", canDispatch),
     workerReceipt: (intent) => command(intent, "workerReceipt"),
   };
 }

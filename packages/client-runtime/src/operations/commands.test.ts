@@ -643,8 +643,17 @@ describe("V2 environment commands", () => {
       expect(waiting.pollUnsafe()).toBeUndefined();
       yield* SubscriptionRef.set(supervisor.state, AVAILABLE_CONNECTION_STATE);
       expect((yield* Fiber.join(waiting))._tag).toBe("RpcClientError");
+      yield* SubscriptionRef.set(supervisor.state, {
+        ...CONNECTED_STATE,
+        phase: "backoff" as const,
+      });
+      const stalled = yield* send(true);
+      yield* TestClock.adjust("3 minutes");
+      expect(stalled.pollUnsafe()).toBeDefined();
+      expect((yield* Fiber.join(stalled))._tag).toBe("RpcClientError");
       expect(commands.map((command) => command.commandId)).toEqual([
         "command-host-gone-false",
+        "command-host-gone-true",
         "command-host-gone-true",
       ]);
     }).pipe(Effect.provide(layerTestRandom)),
@@ -753,6 +762,31 @@ describe("V2 environment commands", () => {
         }),
     },
   ] as const;
+
+  it.effect("bounds an unanswered native first launch without assuming non-delivery", () =>
+    Effect.gen(function* () {
+      const supervisor = yield* makeSupervisor({ commands: [], projects: [], launches: [] });
+      const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      const attempts: CommandId[] = [];
+      const client = {
+        ...healthy.client,
+        [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input: OrchestrationV2ThreadLaunchInput) =>
+          Effect.sync(() => attempts.push(input.commandId)).pipe(Effect.andThen(Effect.never)),
+      } as unknown as WsRpcProtocolClient;
+      yield* SubscriptionRef.set(supervisor.session, Option.some({ ...healthy, client }));
+      const fiber = yield* turnSends[0]
+        .send(CommandId.make("silent-launch"))
+        .pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.flip,
+          Effect.forkChild,
+        );
+      yield* TestClock.adjust("1 minute");
+      expect(fiber.pollUnsafe()).toBeDefined();
+      expect(isAtomCommandOutcomeUnknown(AsyncResult.fail(yield* Fiber.join(fiber)))).toBe(true);
+      expect(attempts).toEqual(["silent-launch"]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
 
   const sendFailingFirstAttempt = Effect.fn("TestEnvironmentCommands.sendFailingFirstAttempt")(
     function* (turnSend: (typeof turnSends)[number], failure: Effect.Effect<never, Refused>) {

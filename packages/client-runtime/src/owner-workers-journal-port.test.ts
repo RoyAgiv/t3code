@@ -14,7 +14,16 @@ import {
   type OwnerWorkersJournalResponse,
 } from "@t3tools/contracts/ownerWorkersJournal";
 import * as Schema from "effect/Schema";
-import { createCanonicalOwnerWorkersPort } from "./owner-workers-journal-port.ts";
+import {
+  isCurrentOwnerWorkersReceipt,
+  ownerWorkersLocalCanStart,
+  submitOwnerWorkers,
+  type OwnerWorkersLocalMarker,
+} from "./owner-workers-client.ts";
+import {
+  bindOwnerWorkersSession,
+  createCanonicalOwnerWorkersPort,
+} from "./owner-workers-journal-port.ts";
 
 const decode = Schema.decodeUnknownSync(OrchestrationV2CreateWorkersInput);
 const saved = (draftId: string): OwnerWorkersJournalIntent => ({
@@ -56,7 +65,7 @@ function fixture() {
       status: "accepted",
       receipt: {
         commandId: input.commandId,
-        host: "fixture-worker",
+        host: "hyde-linux-mini-m4-1",
         environmentId: EnvironmentId.make("fixture-env"),
         projectId: ProjectId.make("fixture-project"),
         threadId: ThreadId.make("fixture-thread"),
@@ -214,6 +223,92 @@ function fixture() {
 }
 
 describe("canonical owner Workers port contract", () => {
+  it("retains custody across an incompatible session, rollback and stale disconnect", async () => {
+    const f = fixture();
+    const records = new Map<string, "workers" | "macbook">();
+    const marker: OwnerWorkersLocalMarker = {
+      read: async (key) => records.get(key) ?? "absent",
+      reserve: async (key, mode) => {
+        const old = records.get(key);
+        if (old) return old === mode ? "existing" : "conflict";
+        records.set(key, mode);
+        return "created";
+      },
+    };
+    const policy = {
+      macbookEnvironmentId: EnvironmentId.make("fixture-local"),
+      workerEnvironmentIds: [EnvironmentId.make("fixture-env")],
+      heldEnvironmentIds: [EnvironmentId.make("fixture-held")],
+    };
+    const profile = { marker, policy };
+    const entry = saved("restore");
+    const draft = {
+      draftId: "restore",
+      environmentId: entry.environmentId,
+      projectId: entry.projectId,
+      title: entry.intent.title,
+      message: entry.intent.message,
+      modelSelection: entry.intent.modelSelection,
+      unsupportedContext: false,
+      ...policy,
+    };
+    const first = new AbortController();
+    const next = new AbortController();
+    const rollback = new AbortController();
+    const connect = () => f.connect("fixture-owner").connection;
+    expect(await bindOwnerWorkersSession(connect(), profile, first.signal)).toBe(true);
+    const accepted = await submitOwnerWorkers(draft, marker);
+    if (accepted.status !== "accepted") throw Error("missing original receipt: " + accepted.reason);
+    expect(isCurrentOwnerWorkersReceipt(accepted.receipt)).toBe(true);
+    expect(
+      await bindOwnerWorkersSession(
+        {
+          ...connect(),
+          readiness: async () => ({ ...readiness, protocol: "incompatible" }),
+        },
+        profile,
+        next.signal,
+      ),
+    ).toBe(false);
+    expect(isCurrentOwnerWorkersReceipt(accepted.receipt)).toBe(false);
+    expect(await submitOwnerWorkers(draft, marker)).toMatchObject({ reason: "not_provisioned" });
+    expect(await ownerWorkersLocalCanStart(draft.draftId, marker)).toBe(false);
+    expect(await bindOwnerWorkersSession(connect(), profile, rollback.signal)).toBe(true);
+    first.abort();
+    next.abort();
+    expect(await submitOwnerWorkers(draft, marker)).toEqual(accepted);
+    expect(f.dispatches()).toBe(1);
+    rollback.abort();
+    expect(await submitOwnerWorkers(draft, marker)).toMatchObject({ reason: "not_provisioned" });
+  });
+
+  it("recovers a lost acknowledgement with a single read, including across an adapter restart", async () => {
+    const f = fixture();
+    const { connection } = f.connect("fixture-owner");
+    const entry = saved("reply-loss");
+    let writes = 0;
+    let reads = 0;
+    const port = await createCanonicalOwnerWorkersPort({
+      ...connection,
+      createWorkers: async (intent) => {
+        writes++;
+        await connection.createWorkers(intent);
+        throw Error("lost after acceptance");
+      },
+      workerReceipt: async (intent) => {
+        reads++;
+        return connection.workerReceipt(intent);
+      },
+    });
+    expect(await port!.rememberIntent("reply-loss", entry)).toBe("stored");
+    const result = await port!.createWorkers(entry.intent);
+    expect(result.status).toBe("accepted");
+    expect([writes, reads, f.dispatches()]).toEqual([1, 1, 1]);
+    const restored = await createCanonicalOwnerWorkersPort(f.connect("fixture-owner").connection);
+    expect(await restored!.workerReceipt(entry.intent)).toEqual(result);
+    expect(f.dispatches()).toBe(1);
+  });
+
   it("never provisions without a verified current canonical connection", async () => {
     const f = fixture(),
       { connection } = f.connect("fixture-owner");
