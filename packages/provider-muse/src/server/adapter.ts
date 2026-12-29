@@ -29,6 +29,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -105,6 +106,24 @@ import { MuseProviderCapabilities } from "./capabilities.ts";
 
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
 const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
+const isTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+
+function hostLoss(exit: ProcessExit | undefined) {
+  if (exit?.signal)
+    return {
+      code: "muse_process_signal",
+      detail: "Muse exited unexpectedly (" + exit.signal + ")",
+    };
+  if (exit?.code != null)
+    return {
+      code: "muse_process_exit_" + exit.code,
+      detail: "Muse exited unexpectedly (code " + exit.code + ")",
+    };
+  return {
+    code: "muse_connection_closed",
+    detail: "Muse connection closed unexpectedly (exit unconfirmed)",
+  };
+}
 
 export interface MuseAdapterOptions {
   readonly instanceId: ProviderInstanceId;
@@ -255,12 +274,14 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       type Inbox =
         | { type: "notification"; method: string; params: unknown; epoch: number }
         | { type: "failure"; cause: unknown; epoch: number }
+        | { type: "disconnect"; exit: Deferred.Deferred<ProcessExit>; epoch: number }
         | { type: "flush"; turn: ActiveTurn };
       const inbox = yield* Queue.unbounded<Inbox>();
       const commands = yield* Semaphore.make(1);
       const eventPermit = yield* Semaphore.make(1);
       let host: MuseSdkHost;
       let hostEpoch = 0;
+      let lostEpoch: number | undefined;
       let closed = false;
       let broken = false;
       // Only idle host failures can be retried on this runtime.
@@ -966,6 +987,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         detail?: string,
         disposition: "reusable" | "broken" = "reusable",
         quota?: { readonly resetsAtMs: number },
+        lossCode?: string,
       ) {
         if (active !== turn || seenTerminals.has(turn.nativeId)) return;
         seenTerminals.add(turn.nativeId);
@@ -1020,6 +1042,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
                   ? "usage_limit"
                   : "provider_error",
             message: detail ?? "Muse turn failed.",
+            code: lossCode,
             ...(usageLimited
               ? {
                   resetAt: museUsageLimitResetAt(
@@ -1068,7 +1091,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         }
         yield* Deferred.succeed(turn.done, undefined);
       });
-      const failHost = Effect.fnUntraced(function* (cause: unknown) {
+      const failHost = Effect.fnUntraced(function* (cause: unknown, lossCode?: string) {
         if (closed || broken) return;
         hostEpoch++;
         // Registration can replace the host while failure events are consumed.
@@ -1084,7 +1107,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
           : failure instanceof Error
             ? failure.message
             : "Muse transport failed.";
-        if (turn) yield* finish(turn, "failed", detail, "broken");
+        if (turn) yield* finish(turn, "failed", detail, "broken", undefined, lossCode);
         else {
           yield* updateThread({ status: "error" });
           yield* updateSession("error", detail);
@@ -1726,7 +1749,15 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
               }
               turn.dirty.clear();
             } else if (entry.epoch === hostEpoch) {
-              if (entry.type === "failure") yield* failHost(entry.cause);
+              if (entry.type === "disconnect") {
+                // Preserve FIFO order with final notifications and do not initiate
+                // teardown until we know whether the process exited on its own.
+                const exit = yield* Deferred.await(entry.exit).pipe(
+                  Effect.timeoutOption("100 millis"),
+                );
+                const loss = hostLoss(Option.getOrUndefined(exit));
+                if (entry.epoch === hostEpoch) yield* failHost(new Error(loss.detail), loss.code);
+              } else if (entry.type === "failure") yield* failHost(entry.cause);
               else {
                 if (options.nativeEventLogger && entry.method !== "item/delta")
                   yield* options.nativeEventLogger.write(
@@ -1771,6 +1802,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         yield* Scope.addFinalizer(scope, stopper.stop());
         const runSync = Effect.runSyncWith(yield* Effect.context<never>());
         const processExited = yield* Deferred.make<ProcessExit>();
+        const exitEvidence = yield* Deferred.make<ProcessExit>();
         let stopAfterExit = stopper.stop();
         // Observe raw exit before acquisition: inherited stdout can also block startup cleanup.
         yield* Deferred.await(processExited).pipe(
@@ -1787,6 +1819,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
               runtimeMode: input.runtimePolicy.runtimeMode,
               onProcessExit: (exit) => {
                 stopAfterExit = stopper.stop(exit.signal === "SIGKILL");
+                Deferred.doneUnsafe(exitEvidence, Effect.succeed(exit));
                 Deferred.doneUnsafe(processExited, Effect.succeed(exit));
               },
               onProcessSpawn: (pid) =>
@@ -1845,32 +1878,19 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
             return {};
           throw new Error(`Unsupported Muse server request: ${request.method}`);
         });
-        void created.connection.closed.then(() => {
-          if (!closed && epoch === hostEpoch)
-            Queue.offerUnsafe(inbox, {
-              type: "failure",
-              cause: new Error("Muse connection closed unexpectedly"),
-              epoch,
-            });
-        });
-        const reportExit = (exit: ProcessExit) => {
-          if (!closed && epoch === hostEpoch) {
-            const reason = created
-              .stderrTail?.()
-              .findLast((line) => line.trim())
-              ?.trim();
-            Queue.offerUnsafe(inbox, {
-              type: "failure",
-              cause: new Error(
-                `Muse exited unexpectedly (${exit.code ?? exit.signal})${reason ? `: ${reason}` : ""}`,
-              ),
-              epoch,
-            });
-          }
+        // A pipe can reach EOF just before Node publishes the child's exit.
+        // Fence this epoch immediately, then collect one bounded, sanitized result.
+        const disconnected = (exit?: ProcessExit) => {
+          if (closed || epoch !== hostEpoch) return;
+          if (exit) Deferred.doneUnsafe(exitEvidence, Effect.succeed(exit));
+          if (lostEpoch === epoch) return;
+          lostEpoch = epoch;
+          Queue.offerUnsafe(inbox, { type: "disconnect", epoch, exit: exitEvidence });
         };
-        void created.exited.then(reportExit);
+        void created.connection.closed.then(() => disconnected());
+        void created.exited.then(disconnected);
         yield* Deferred.await(processExited).pipe(
-          Effect.tap((exit) => Effect.sync(() => reportExit(exit))),
+          Effect.tap((exit) => Effect.sync(() => disconnected(exit))),
           Effect.forkIn(scope),
         );
       });
@@ -2071,7 +2091,18 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         turnInput: ProviderAdapter.ProviderAdapterTurnInput,
         compact = false,
       ) {
-        if (!validateThread(turnInput.providerThread) || broken || closed)
+        const epoch = hostEpoch;
+        const unavailable = () => closed || broken || epoch !== hostEpoch || lostEpoch === epoch;
+        const refused = () =>
+          new ProviderAdapter.ProviderAdapterTurnStartError({
+            driver: MUSE_PROVIDER,
+            threadId: turnInput.threadId,
+            providerThreadId: turnInput.providerThread.id,
+            runId: turnInput.runId,
+            refusedBeforePrompt: true,
+            cause: protocolError("Muse host disconnected before prompt delivery"),
+          });
+        if (!validateThread(turnInput.providerThread) || unavailable())
           return yield* protocolError("Muse thread is not attached to this host");
         if (active)
           return yield* new ProviderAdapter.ProviderAdapterProtocolError({
@@ -2138,6 +2169,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
           compact,
         };
         yield* Effect.gen(function* () {
+          if (unavailable()) return yield* refused();
           thread = turnInput.providerThread;
           active = turn;
           yield* emit({
@@ -2182,7 +2214,10 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
               turnInput.runtimePolicy.workspace?.extraRoots ?? [],
               (root) => museCanonicalPath(root).pipe(Effect.flatMap(museWorkspaceRoot)),
             );
+            if (unavailable() || active !== turn) return yield* refused();
             yield* turnInput.onPromptOffer ?? Effect.void;
+            // The host can die while the server persists an inline handoff.
+            if (unavailable() || active !== turn) return yield* refused();
             const result = yield* request(
               "turn/start",
               {
@@ -2226,6 +2261,9 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
               : error instanceof Error
                 ? error.message
                 : "Muse could not start the turn.";
+            // The disconnect event owns the broken terminal, including the
+            // case where the SDK rejects a pending command as it closes.
+            if (lostEpoch === epoch) return Effect.void;
             return eventPermit.withPermits(1)(finish(turn, "failed", detail));
           }),
         );
@@ -2318,15 +2356,16 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         startTurn: (args) =>
           start(args).pipe(
             commands.withPermits(1),
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: MUSE_PROVIDER,
-                  threadId: args.threadId,
-                  providerThreadId: args.providerThread.id,
-                  runId: args.runId,
-                  cause,
-                }),
+            Effect.mapError((cause) =>
+              isTurnStartError(cause)
+                ? cause
+                : new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: MUSE_PROVIDER,
+                    threadId: args.threadId,
+                    providerThreadId: args.providerThread.id,
+                    runId: args.runId,
+                    cause,
+                  }),
             ),
           ),
         compactThread: (args) => start(args, true).pipe(commands.withPermits(1)),
