@@ -22,6 +22,7 @@ export function makeDarwinLaunchAdmission() {
   let last: Reading | undefined;
   let strained = false;
   let recovering = false;
+  let warming = true;
   let calm = 0;
   let remaining = 0;
 
@@ -53,7 +54,9 @@ export function makeDarwinLaunchAdmission() {
       (growing && tightSwap);
     const wasRecovering = recovering;
     if (emergency || (recent && strained && stress)) recovering = true;
+    if (!recent) warming = true;
     if (recovering) {
+      warming = false;
       // Require consecutive fresh, low-pressure readings. A missing monitor cannot
       // clear the hold by itself. A healthy disk and low load allow degraded recovery.
       const clear =
@@ -68,15 +71,22 @@ export function makeDarwinLaunchAdmission() {
         (level === 1 || (!tightDisk && load < 1));
       calm = clear ? (recent ? calm + 1 : 1) : 0;
       if (calm >= 7) recovering = false;
+    } else if (warming) {
+      // At daemon startup and after sleep a single good reading cannot predict
+      // the cost of restoring a full backlog. An unused or refunded first
+      // slot is not a probe: session restoration can start well after login.
+      const idle = calm === 2 && remaining === 1;
+      calm = !recent || idle || stress || (growing && (falling || backedUp)) ? 2 : calm + 1;
+      if (calm >= 7) warming = false;
     } else calm = 0;
     strained = stress;
     last = sample;
     // Two clear samples before the first probe, then 1, 2, 4, 8, 16 turn
     // claims per sample. Existing daemon limits apply unchanged at steady state.
-    remaining = !recovering ? Infinity : calm < 2 ? 0 : 2 ** (calm - 2);
+    remaining = !recovering && !warming ? Infinity : calm < 2 ? 0 : 2 ** (calm - 2);
     if (remaining > 0) turns.openUnsafe();
     else turns.closeUnsafe();
-    if (recovering) titles.closeUnsafe();
+    if (recovering || remaining === 0) titles.closeUnsafe();
     else titles.openUnsafe();
     if (wasRecovering !== recovering) {
       yield* recovering
@@ -98,9 +108,14 @@ export function makeDarwinLaunchAdmission() {
         latch.closeUnsafe();
         return;
       }
-      if (!recovering || last === held) return last;
-      if (title || remaining === 0) return;
-      if (--remaining === 0) latch.closeUnsafe();
+      if (remaining === Infinity || last === held) return last;
+      // During startup both lanes share the probe so a title-only backlog
+      // can make progress without bypassing the host launch budget.
+      if ((title && recovering) || remaining === 0) return;
+      if (--remaining === 0) {
+        turns.closeUnsafe();
+        titles.closeUnsafe();
+      }
       return last;
     }
 
@@ -113,9 +128,10 @@ export function makeDarwinLaunchAdmission() {
         if (!held) return;
         return {
           refund() {
-            if (recovering && held === last) {
+            if (remaining !== Infinity && held === last) {
               remaining++;
-              latch.openUnsafe();
+              turns.openUnsafe();
+              if (warming) titles.openUnsafe();
             }
           },
           // A provider quota or worktree setup wait can outlive admission.

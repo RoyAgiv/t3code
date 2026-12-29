@@ -1243,6 +1243,84 @@ const layerDarwin = (
   );
 
 describe("HostResources pressure on macOS", () => {
+  it.effect("shares a short launch ramp across a fresh burst and repeats it after sleep", () =>
+    Effect.gen(function* () {
+      const gate = makeDarwinLaunchAdmission();
+      const calm = {
+        level: 1,
+        diskFreeBytes: 21 * GiB,
+        loadPerCpu: 10.84 / 8,
+        swap: { usedBytes: 1940.25 * MiB, freeBytes: 120 * MiB },
+      };
+      for (const start of [0, 60_000]) {
+        for (const [index, count] of [1, 2, 4, 8, 16, 64].entries()) {
+          const at = start + index * 5000;
+          yield* gate.observe({ ...calm, at });
+          const empty = gate.turns.reserve(at)!;
+          empty.refund();
+          const issued = Array.from({ length: 64 }, () => gate.turns.reserve(at));
+          assert.equal(issued.filter(Boolean).length, count);
+          assert.equal(Boolean(gate.titles.reserve(at)), count === 64);
+        }
+      }
+    }),
+  );
+
+  it.effect("rearms the disk hold when pressure returns after a short recovery", () =>
+    Effect.gen(function* () {
+      const gate = makeDarwinLaunchAdmission();
+      const low = {
+        level: null,
+        loadPerCpu: null,
+        diskFreeBytes: 0.2 * GiB,
+        swap: { usedBytes: 7.7 * GiB, freeBytes: GiB },
+      };
+      const clear = {
+        level: 1,
+        loadPerCpu: 10.84 / 8,
+        diskFreeBytes: 21 * GiB,
+        swap: { usedBytes: 1940.25 * MiB, freeBytes: GiB },
+      };
+      yield* gate.observe({
+        ...low,
+        at: 0,
+        diskFreeBytes: 226 * MiB,
+        loadPerCpu: 339.34 / 8,
+        swap: { usedBytes: 18978 * MiB, freeBytes: 734 * MiB },
+      });
+      for (const start of [0, 15_000]) {
+        assert.isUndefined(gate.turns.reserve(start));
+        yield* gate.observe({ ...clear, at: start + 5000 });
+        assert.isUndefined(gate.turns.reserve(start + 5000));
+        yield* gate.observe({ ...clear, at: start + 10_000 });
+        assert.isDefined(gate.turns.reserve(start + 10_000));
+        assert.isUndefined(gate.turns.reserve(start + 10_000));
+        yield* gate.observe({ ...low, at: start + 15_000 });
+        assert.isUndefined(gate.titles.reserve(start + 15_000));
+      }
+      assert.isUndefined(gate.turns.reserve(30_000));
+    }),
+  );
+
+  it.effect("does not spend the login ramp on empty polls before restoration begins", () =>
+    Effect.gen(function* () {
+      const gate = makeDarwinLaunchAdmission();
+      const clear = { level: 1, diskFreeBytes: 21 * GiB, loadPerCpu: 0.4, swap: undefined };
+      for (let at = 0; at <= 60_000; at += 5000) {
+        yield* gate.observe({ ...clear, at });
+        const empty = gate.turns.reserve(at)!;
+        empty.refund();
+      }
+      assert.isDefined(gate.turns.reserve(60_000));
+      assert.isUndefined(gate.turns.reserve(60_000));
+      assert.isUndefined(gate.titles.reserve(60_000));
+      yield* gate.observe({ ...clear, at: 65_000 });
+      assert.isDefined(gate.titles.reserve(65_000));
+      assert.isDefined(gate.turns.reserve(65_000));
+      assert.isUndefined(gate.turns.reserve(65_000));
+    }),
+  );
+
   it.effect("checks the data volume even when both T3 locations have ample space", () =>
     Effect.gen(function* () {
       const host = yield* HostResources.HostResources;

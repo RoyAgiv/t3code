@@ -905,9 +905,9 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
       }),
   );
 
-  it.effect(
-    "keeps pressure-held launches unclaimed across worker replacement, then drains once",
-    () =>
+  it.effect.each([{ boot: "healthy" }, { boot: "pressured" }])(
+    "keeps pressure-held launches unclaimed across a $boot worker replacement, then drains once",
+    ({ boot }) =>
       Effect.gen(function* () {
         const outbox = yield* EffectOutbox.EffectOutboxV2;
         const commandId = CommandId.make("command:pressure");
@@ -1003,8 +1003,9 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
           reason: "user stopped",
         });
         const gate = yield* start;
-        yield* gate.observe({ ...hot, at: yield* Clock.currentTimeMillis });
-        for (const count of [0, 1, 3, 7, 15, 31, 54]) {
+        const pressured = boot === "pressured";
+        if (pressured) yield* gate.observe({ ...hot, at: yield* Clock.currentTimeMillis });
+        for (const count of [...(pressured ? [0] : []), 1, 3, 7, 15, 31, 54]) {
           yield* TestClock.adjust("5 seconds");
           yield* gate.observe({
             ...hot,
@@ -1018,7 +1019,7 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
           yield* TestClock.adjust(0);
           assert.equal(yield* Queue.size(executions), 0);
           assert.equal(seen.length, count + 1);
-          if (count < 54) assert.isFalse(seen.includes(title.id));
+          if (pressured && count < 54) assert.isFalse(seen.includes(title.id));
         }
         assert.deepEqual(
           seen.toSorted(),
