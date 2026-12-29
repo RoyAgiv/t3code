@@ -34,6 +34,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as Config from "../config.ts";
+import { makeDarwinLaunchAdmission } from "./DarwinLaunchAdmission.ts";
 import { macAgentUsage } from "./Model.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 import { readWindowsFixedDrivesNative, type WindowsFixedDrive } from "./windowsFixedDrives.ts";
@@ -46,6 +47,7 @@ export class HostResources extends Context.Service<
     readonly pressure: Stream.Stream<HostPressure>;
     /** The latest pressure, sampling once when nobody listens. */
     readonly readPressure: Effect.Effect<HostPressure>;
+    readonly admission?: ReturnType<typeof makeDarwinLaunchAdmission>;
   }
 >()("t3/resourceTelemetry/HostResources") {}
 
@@ -1077,7 +1079,8 @@ const make = Effect.fn("makeHostResources")(function* () {
     return { hasLimit, availableShare: lowestShare };
   });
 
-  // Untraced: it runs every few seconds while a client listens.
+  const admission = platform === "darwin" ? makeDarwinLaunchAdmission() : undefined;
+  // Untraced: the daemon and dashboard share one pressure sample every few seconds.
   const samplePressure = Effect.fnUntraced(function* () {
     const linux = platform === "linux";
     const root = linux ? yield* cgroupRoot : CGROUP_ROOT;
@@ -1116,10 +1119,11 @@ const make = Effect.fn("makeHostResources")(function* () {
           ? Math.min(cgroupMemory.availableShare, hostAvailableShare)
           : (cgroupMemory.availableShare ?? hostAvailableShare);
     // The running sidecar reads it: under pressure a newly spawned `sysctl` may never start.
-    const darwinMemoryLevel =
+    const memory =
       platform === "darwin"
-        ? yield* nativeTelemetry.memoryPressureLevel.pipe(Effect.orElseSucceed(() => null))
+        ? yield* nativeTelemetry.memoryPressure.pipe(Effect.orElseSucceed(() => null))
         : null;
+    const darwinMemoryLevel = memory?.level ?? null;
     const cpuSome = psiAverage(cpuPsi, "some", "avg60");
     // Windows reports a zero load average, which would read as calm.
     const loadPerCpu =
@@ -1170,6 +1174,21 @@ const make = Effect.fn("makeHostResources")(function* () {
       diskFreeBytes: disk?.free ?? null,
       diskTotalBytes: disk?.total ?? null,
     };
+    if (admission) {
+      // T3 storage may be on an external drive while the macOS data volume
+      // still backs swap. Use the bounded optional probe, never a subprocess.
+      const data = yield* readDiskSpace("/private/var", { optional: true });
+      yield* admission.observe({
+        level: darwinMemoryLevel,
+        swap: memory?.swap,
+        loadPerCpu,
+        diskFreeBytes:
+          data && data.total > 0
+            ? Math.min(data.free, sample.diskFreeBytes ?? Infinity)
+            : sample.diskFreeBytes,
+        at: yield* Clock.currentTimeMillis,
+      });
+    }
     const unread = yield* Ref.updateAndGet(unreadSamples, (counts) => ({
       memory:
         sample.memorySome === null &&
@@ -1416,7 +1435,12 @@ const make = Effect.fn("makeHostResources")(function* () {
   const readPressure = Stream.runHead(pressure).pipe(
     Effect.map((latest) => (latest._tag === "Some" ? latest.value : CALM_HOST_PRESSURE)),
   );
-  return HostResources.of({ read: Cache.get(cache, "host"), pressure, readPressure });
+  return HostResources.of({
+    read: Cache.get(cache, "host"),
+    pressure,
+    readPressure,
+    ...(admission ? { admission } : {}),
+  });
 });
 
 export const layer = Layer.effect(HostResources, make());

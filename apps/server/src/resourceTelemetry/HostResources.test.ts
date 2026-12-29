@@ -3,6 +3,7 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import { hostPressureWarningKinds } from "@t3tools/contracts/resourceTelemetry";
 import * as AgentScope from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -15,6 +16,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Config from "../config.ts";
+import { makeDarwinLaunchAdmission } from "./DarwinLaunchAdmission.ts";
 import * as HostResources from "./HostResources.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 import * as WindowsFixedDrives from "./windowsFixedDrives.ts";
@@ -182,6 +184,7 @@ describe("HostResources.layer", () => {
     Effect.gen(function* () {
       const snapshot = yield* read;
 
+      assert.isUndefined((yield* HostResources.HostResources).admission);
       // One CPU of quota, 150 ms of it used during the 200 ms sample.
       assert.strictEqual(snapshot.cpuCount, 1);
       assert.strictEqual(snapshot.cpuUtilization, 0.75);
@@ -1218,13 +1221,16 @@ const answersOnce = (level: number) => {
   });
 };
 
-const layerDarwin = (monitor: Partial<NativeTelemetryClient.NativeTelemetryClient["Service"]>) =>
+const layerDarwin = (
+  monitor: Partial<NativeTelemetryClient.NativeTelemetryClient["Service"]>,
+  options: HostProbeOptions = {},
+) =>
   HostResources.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         NativeTelemetryClient.layerTest(monitor),
         Layer.succeed(HostProcess.Platform, "darwin"),
-        makeHostProbes().layer,
+        makeHostProbes(options).layer,
         FileSystem.layerNoop({}),
         layerConfig,
         // Under pressure a new process may never start, so sampling must not spawn one.
@@ -1237,6 +1243,88 @@ const layerDarwin = (monitor: Partial<NativeTelemetryClient.NativeTelemetryClien
   );
 
 describe("HostResources pressure on macOS", () => {
+  it.effect("checks the data volume even when both T3 locations have ample space", () =>
+    Effect.gen(function* () {
+      const host = yield* HostResources.HostResources;
+      yield* host.readPressure;
+      assert.isUndefined(host.admission!.turns.reserve(yield* Clock.currentTimeMillis));
+    }).pipe(
+      Effect.provide(
+        layerDarwin(
+          { memoryPressure: Effect.succeed({ level: 4 }) },
+          {
+            disksByPath: { "/private/var": { blocks: 512, bavail: 6, bsize: GiB } },
+          },
+        ),
+      ),
+    ),
+  );
+
+  it.effect(
+    "uses swap growth even when displayed pressure stays unchanged and shares the monitor",
+    () => {
+      let calls = 0;
+      return Effect.gen(function* () {
+        const host = yield* HostResources.HostResources;
+        const gate = host.admission!.turns;
+        yield* Stream.runDrain(host.pressure).pipe(Effect.forkScoped);
+        yield* Stream.runDrain(host.pressure).pipe(Effect.forkScoped);
+        yield* gate.ready;
+        const permit = gate.reserve(yield* Clock.currentTimeMillis)!;
+        assert.isDefined(permit);
+        yield* TestClock.adjust("10 seconds");
+        assert.equal(calls, 3);
+        assert.isUndefined(gate.reserve(yield* Clock.currentTimeMillis));
+        const parked = yield* permit.recheck.pipe(Effect.forkScoped);
+        yield* TestClock.adjust("5 seconds");
+        assert.isUndefined(parked.pollUnsafe());
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(parked);
+        // A retry within the same sample keeps its original reservation.
+        yield* permit.recheck;
+        assert.isUndefined(gate.reserve(yield* Clock.currentTimeMillis));
+        yield* TestClock.adjust("25 seconds");
+        for (let index = 0; index < 64; index++) {
+          assert.isDefined(gate.reserve(yield* Clock.currentTimeMillis));
+        }
+        assert.equal(calls, 10);
+      }).pipe(
+        Effect.provide(
+          layerDarwin({
+            memoryPressure: Effect.sync(() => ({
+              level: 1,
+              swap: { freeBytes: GiB / 4, usedBytes: Math.min(++calls, 3) * GiB },
+            })),
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "rejects stale readings after wake and never treats missing telemetry as recovery",
+    () =>
+      Effect.gen(function* () {
+        const gate = makeDarwinLaunchAdmission();
+        const reading = { level: 1, diskFreeBytes: 7 * GiB, loadPerCpu: 0.4, swap: undefined };
+        yield* gate.observe({ ...reading, at: 0 });
+        assert.isDefined(gate.turns.reserve(0));
+        assert.isUndefined(gate.turns.reserve(20_000));
+        yield* gate.observe({ ...reading, level: 2, at: 20_000 });
+        assert.isDefined(gate.turns.reserve(20_000));
+        yield* gate.observe({ ...reading, level: 2, at: 25_000 });
+        assert.isUndefined(gate.turns.reserve(25_000));
+        yield* gate.observe({ ...reading, at: 30_000 });
+        yield* gate.observe({ ...reading, level: null, diskFreeBytes: null, at: 35_000 });
+        yield* gate.observe({ ...reading, at: 40_000 });
+        assert.isUndefined(gate.turns.reserve(40_000));
+        yield* gate.observe({ ...reading, at: 45_000 });
+        assert.isDefined(gate.turns.reserve(45_000));
+        yield* gate.observe({ ...reading, level: 4, at: 50_000 });
+        assert.isUndefined(gate.turns.reserve(50_000));
+      }),
+  );
+
   it.effect("keeps critical pressure visible but only warns above 8 GiB across the app", () => {
     let bytes = 2 * GiB;
     return Effect.gen(function* () {
@@ -1252,7 +1340,7 @@ describe("HostResources pressure on macOS", () => {
     }).pipe(
       Effect.provide(
         layerDarwin({
-          memoryPressureLevel: Effect.succeed(4),
+          memoryPressure: Effect.succeed({ level: 4 }),
           processFootprints: Effect.sync(() => [
             { pid: 1, ppid: 0, name: "desktop", footprintBytes: bytes++ },
             { pid: 2, ppid: 1, name: "agent", footprintBytes: 6 * GiB },
@@ -1277,6 +1365,10 @@ describe("HostResources pressure on macOS", () => {
         "severe",
         "none",
       ]);
-    }).pipe(Effect.provide(layerDarwin({ memoryPressureLevel: answersOnce(4) }))),
+    }).pipe(
+      Effect.provide(
+        layerDarwin({ memoryPressure: answersOnce(4).pipe(Effect.map((level) => ({ level }))) }),
+      ),
+    ),
   );
 });

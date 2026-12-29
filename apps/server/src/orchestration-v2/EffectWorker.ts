@@ -5,6 +5,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { causeErrorTag, errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -19,6 +20,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as SqlError from "effect/sql/SqlError";
 
 import {
@@ -40,6 +42,7 @@ import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { HostResources } from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 
@@ -1187,6 +1190,11 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
       const worker = yield* OrchestrationEffectWorkerV2;
       const launches = Option.getOrUndefined(yield* Effect.serviceOption(DelegateLaunches));
       const scope = yield* Effect.scope;
+      const resources = Option.getOrUndefined(yield* Effect.serviceOption(HostResources));
+      if (resources?.admission) {
+        // One shared sampler, even when no client is watching the dashboard.
+        yield* Stream.runDrain(resources.pressure).pipe(Effect.forkScoped);
+      }
       const requestedLivenessPollIntervalMs =
         options.livenessPollIntervalMs ?? DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
       const livenessPollIntervalMs = Number.isFinite(requestedLivenessPollIntervalMs)
@@ -1197,6 +1205,8 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
       // so slow or wedged effects in one lane cannot starve control or unrelated turns.
       // Long-lived daemon loop: untraced so every worker claim starts its own span cleanly.
       const runLane = Effect.fnUntraced(function* (lane: EffectOutbox.EffectLane) {
+        const gate =
+          lane === "turns" || lane === "titles" ? resources?.admission?.[lane] : undefined;
         const override = options.lanes?.[lane];
         const config = { ...DEFAULT_EFFECT_LANE_OPTIONS[lane], ...override };
         const hardSemaphore = yield* Semaphore.make(config.hardCap);
@@ -1210,10 +1220,17 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
 
         const runWorker = Effect.gen(function* () {
           while (true) {
+            // Keep the original pending SQLite row, without a lease or a retry.
+            if (gate) yield* gate.ready;
             // Masked so the permit always passes to the forked attempt, which releases it on exit.
             const outcome = yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
                 yield* restore(hardSemaphore.take(1));
+                const permit = gate?.reserve(yield* Clock.currentTimeMillis);
+                if (gate && !permit) {
+                  yield* hardSemaphore.release(1);
+                  return "blocked" as const;
+                }
                 const free = config.hardCap - inFlight;
                 inFlight++;
                 const slot = yield* Deferred.make<"worked" | "idle" | "failed">();
@@ -1230,6 +1247,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                                 Math.min(config.concurrency, config.hardCap) - 1,
                               ),
                               release: Deferred.succeed(slot, "worked"),
+                              ...(permit && { hostReady: permit.recheck }),
                             }
                           : undefined,
                     })
@@ -1243,6 +1261,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                     ),
                 ).pipe(
                   Effect.onExit((exit) => {
+                    if (Exit.isSuccess(exit) && exit.value === "idle") permit?.refund();
                     inFlight--;
                     return hardSemaphore
                       .release(1)
@@ -1265,6 +1284,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
               }),
             );
 
+            if (outcome === "blocked") continue;
             if (outcome === "worked") {
               yield* Effect.yieldNow;
               continue;

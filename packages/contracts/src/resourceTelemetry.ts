@@ -364,6 +364,13 @@ export const ResourceMonitorMemoryPressureEvent = Schema.Struct({
   requestId: TrimmedNonEmptyString,
   /** macOS `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical. */
   level: Schema.NullOr(PositiveInt),
+  /** Absent with older monitors and on hosts without a sampled swap pool. */
+  swap: Schema.optionalKey(
+    Schema.Struct({
+      freeBytes: NonNegativeInt,
+      usedBytes: NonNegativeInt,
+    }),
+  ),
 });
 export type ResourceMonitorMemoryPressureEvent = typeof ResourceMonitorMemoryPressureEvent.Type;
 

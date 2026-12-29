@@ -138,6 +138,27 @@ struct MemoryPressureEvent<'a> {
     request_id: &'a str,
     /// macOS `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical.
     level: Option<u32>,
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swap: Option<SwapUsage>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwapUsage {
+    free_bytes: u64,
+    used_bytes: u64,
+}
+
+#[cfg(target_os = "macos")]
+fn swap_usage(system: &mut System) -> Option<SwapUsage> {
+    // Refresh just the swap pool on the existing monitor. macOS can grow it on demand.
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_swap());
+    (system.total_swap() > 0).then(|| SwapUsage {
+        free_bytes: system.free_swap(),
+        used_bytes: system.used_swap(),
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -1425,6 +1446,8 @@ fn main() -> io::Result<()> {
                                 event_type: "memoryPressure",
                                 request_id: &request_id,
                                 level: memory_pressure_level(),
+                                #[cfg(target_os = "macos")]
+                                swap: swap_usage(&mut collector.system),
                             },
                         )?;
                     }
