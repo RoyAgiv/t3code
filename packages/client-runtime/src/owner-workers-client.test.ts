@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationV2CreateWorkersInput } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
@@ -106,6 +106,71 @@ function fixture() {
 }
 
 describe("owner Workers client authority", () => {
+  it("releases Send on deadline without allowing a tardy history read to launch", async () => {
+    const f = fixture();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.useFakeTimers();
+    try {
+      registerOwnerWorkersPort({
+        ...f.port,
+        workerReceipt: async (intent) => {
+          entered.resolve();
+          await release.promise;
+          return f.port.workerReceipt(intent);
+        },
+      });
+      const sending = submitOwnerWorkers(draft, f.marker);
+      await entered.promise;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await Promise.race([sending, Promise.resolve("stuck")])).toMatchObject({
+        reason: "receipt_unknown",
+      });
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.calls).not.toContain("create");
+      expect(await ownerWorkersLocalCanStart(draft.draftId, f.marker)).toBe(false);
+      registerOwnerWorkersPort(f.port);
+      f.setReceipt(accepted);
+      expect(await submitOwnerWorkers(draft, f.marker)).toEqual(accepted);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      registerOwnerWorkersPort(null);
+      release.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not hold explicit local Send forever on an unresponsive journal", async () => {
+    const f = fixture();
+    vi.useFakeTimers();
+    try {
+      registerOwnerWorkersPort({ ...f.port, reserveExplicitLocal: () => new Promise(() => {}) });
+      const result = ownerWorkersLocalCanStart("local", f.marker);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await Promise.race([result, Promise.resolve("stuck")])).toBe(false);
+    } finally {
+      registerOwnerWorkersPort(null);
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports an exhausted roster and never dispatches when no worker can start", async () => {
+    const f = fixture();
+    registerOwnerWorkersPort(f.port);
+    f.setReceipt({
+      status: "unavailable",
+      commandId: "workers-draft-1",
+      reason: "no_eligible_workers",
+    });
+    expect(await submitOwnerWorkers(draft, f.marker)).toMatchObject({
+      reason: "no_eligible_workers",
+    });
+    expect(f.calls).not.toContain("create");
+    expect(await ownerWorkersLocalCanStart(draft.draftId, f.marker)).toBe(false);
+    registerOwnerWorkersPort(null);
+  });
+
   it("defaults unavailable Workers to no action, allows a deliberate unused local draft", async () => {
     const f = fixture();
     registerOwnerWorkersPort(null);

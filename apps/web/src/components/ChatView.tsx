@@ -174,6 +174,10 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import {
+  ownerWorkersProfile,
+  subscribeOwnerWorkers,
+} from "@t3tools/client-runtime/owner-workers-client";
 import { macbookEnvironmentId as resolveMacbookEnvironmentId } from "@t3tools/client-runtime/placement-policy";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { projectScriptCwd, resolveProjectScripts } from "@t3tools/shared/projectScripts";
@@ -191,6 +195,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { BackgroundThreadContext } from "./chat/backgroundThread";
 import { useLocation, useNavigate } from "@tanstack/react-router";
@@ -1603,7 +1608,9 @@ export default function ChatView(props: ChatViewProps) {
       activeProviderThreadId: serverThread?.activeProviderThreadId ?? null,
     });
   const machineLocked = workspaceLocked || hasSecuredKeys;
-  const ownerPlacementPolicy = useClientSettings((settings) => settings.ownerPlacementPolicy);
+  const ownerProfile = useSyncExternalStore(subscribeOwnerWorkers, ownerWorkersProfile);
+  const savedPolicy = useClientSettings((settings) => settings.ownerPlacementPolicy);
+  const ownerPlacementPolicy = ownerProfile?.policy ?? savedPolicy;
   // onEnvironmentChange only retargets an unsent draft. machineLocked alone does not
   // rule out a started thread: one whose machine is offline never loads its
   // messages, so it would otherwise be offered a machine picker that does nothing.
@@ -1667,12 +1674,12 @@ export default function ChatView(props: ChatViewProps) {
             !ownerPlacementPolicy.heldEnvironmentIds.includes(macbook.environmentId) &&
             environmentById.get(macbook.environmentId)?.connection.phase === "connected";
           return macbook && macbookConnected
-            ? [{ ...macbook, label: gt`My MacBook` }]
+            ? [{ ...macbook, label: gt`Local` }]
             : [
                 {
                   environmentId: ownerPlacementPolicy.macbookEnvironmentId,
                   projectId: null,
-                  label: gt`My MacBook unavailable`,
+                  label: gt`Local`,
                   isPrimary: false,
                   machine: "laptop" as const,
                   disabled: true,
@@ -4789,7 +4796,7 @@ export default function ChatView(props: ChatViewProps) {
                                     : {})}
                                   autoEnvironmentLabel={autoEnvironmentLabel}
                                   autoEnvironmentItemLabel={
-                                    ownerPlacementPolicy !== null ? gt`Workers` : undefined
+                                    ownerPlacementPolicy !== null ? gt`Linux Ingress` : undefined
                                   }
                                   environmentOptionsOverride={placementEnvironmentOptions}
                                   onAutoEnvironment={
@@ -4894,7 +4901,9 @@ export default function ChatView(props: ChatViewProps) {
                   machineLocked={machineLocked}
                   availableEnvironments={logicalProjectEnvironments}
                   autoEnvironmentLabel={autoEnvironmentLabel}
-                  autoEnvironmentItemLabel={ownerPlacementPolicy !== null ? gt`Workers` : undefined}
+                  autoEnvironmentItemLabel={
+                    ownerPlacementPolicy !== null ? gt`Linux Ingress` : undefined
+                  }
                   environmentOptionsOverride={placementEnvironmentOptions}
                   onAutoEnvironment={canAutoBalanceDraft ? onAutoEnvironmentStable : undefined}
                   {...(canChangeEnvironment

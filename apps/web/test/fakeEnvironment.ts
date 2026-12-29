@@ -609,6 +609,7 @@ const encodedDescriptor = Schema.encodeSync(ExecutionEnvironmentDescriptor)(
 export function installFakeEnvironment(
   fixtures: ReadonlyArray<FakeThread>,
   options?: {
+    readonly platformOs?: "darwin" | "linux";
     readonly acceptCommands?: boolean;
     readonly keybindings?: ResolvedKeybindingsConfig;
     readonly extraProjects?: ReadonlyArray<Pick<OrchestrationProjectShell, "id" | "title">>;
@@ -629,6 +630,16 @@ export function installFakeEnvironment(
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
+  if (options?.platformOs) {
+    const environment = baseServerConfig.environment;
+    baseServerConfig = {
+      ...baseServerConfig,
+      environment: {
+        ...environment,
+        platform: { ...environment.platform, os: options.platformOs },
+      },
+    };
+  }
   dispatched = [];
   acceptCommands = options?.acceptCommands === true;
   projects = [
@@ -644,7 +655,15 @@ export function installFakeEnvironment(
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
     if (url.origin !== window.location.origin) return realFetch(input, init);
-    if (url.pathname === "/.well-known/t3/environment") return json(encodedDescriptor);
+    if (url.pathname === "/.well-known/t3/environment")
+      return json(
+        options?.platformOs
+          ? {
+              ...encodedDescriptor,
+              platform: { ...encodedDescriptor.platform, os: options.platformOs },
+            }
+          : encodedDescriptor,
+      );
     if (url.pathname === "/api/auth/session") {
       return json({
         authenticated: true,

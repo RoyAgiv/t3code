@@ -178,15 +178,15 @@ function PlacementHarness({
     {
       environmentId: MACBOOK,
       projectId: ProjectId.make("project-macbook"),
-      label: "My MacBook",
+      label: "Local",
       machine: "laptop",
       isPrimary: false,
     },
   ];
   return (
     <BranchToolbarEnvironmentSelector
-      {...(automatic ? { autoEnvironmentLabel: "Workers" } : {})}
-      autoEnvironmentItemLabel="Workers"
+      {...(automatic ? { autoEnvironmentLabel: "Linux Ingress" } : {})}
+      autoEnvironmentItemLabel="Linux Ingress"
       onAutoEnvironment={onAutoEnvironment}
       envLocked={false}
       environmentId={WORKER}
@@ -196,7 +196,7 @@ function PlacementHarness({
   );
 }
 
-it("offers only Workers and My MacBook under owner placement", async () => {
+it("offers only Linux Ingress and Local under owner placement", async () => {
   const onAutoEnvironment = vi.fn();
   const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
 
@@ -218,15 +218,15 @@ it("offers only Workers and My MacBook under owner placement", async () => {
       .elements()
       .map((element) => element.textContent?.trim());
 
-  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook"]);
+  await expect.poll(optionLabels).toEqual(["Linux Ingress", "Local"]);
 
   // Choosing MacBook routes by its exact enrolled identity, from any origin.
-  await page.getByRole("option", { name: "My MacBook" }).click();
+  await page.getByRole("option", { name: "Local" }).click();
   expect(onEnvironmentChange).toHaveBeenCalledWith(MACBOOK);
   expect(onAutoEnvironment).not.toHaveBeenCalled();
 });
 
-it("keeps Workers available while placed on My MacBook", async () => {
+it("keeps Linux Ingress available while placed on Local", async () => {
   const onAutoEnvironment = vi.fn();
   const onEnvironmentChange = vi.fn<(environmentId: EnvironmentId) => void>();
 
@@ -248,7 +248,7 @@ it("keeps Workers available while placed on My MacBook", async () => {
       .elements()
       .map((element) => element.textContent?.trim());
 
-  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook"]);
+  await expect.poll(optionLabels).toEqual(["Linux Ingress", "Local"]);
 });
 
 it("shows an unavailable MacBook as a disabled choice instead of omitting it", async () => {
@@ -257,8 +257,8 @@ it("shows an unavailable MacBook as a disabled choice instead of omitting it", a
 
   await using screen = await render(
     <BranchToolbarEnvironmentSelector
-      autoEnvironmentLabel="Workers"
-      autoEnvironmentItemLabel="Workers"
+      autoEnvironmentLabel="Linux Ingress"
+      autoEnvironmentItemLabel="Linux Ingress"
       onAutoEnvironment={onAutoEnvironment}
       envLocked={false}
       environmentId={WORKER}
@@ -266,7 +266,7 @@ it("shows an unavailable MacBook as a disabled choice instead of omitting it", a
         {
           environmentId: MACBOOK,
           projectId: null,
-          label: "My MacBook unavailable",
+          label: "Local",
           machine: "laptop",
           isPrimary: false,
           disabled: true,
@@ -286,9 +286,9 @@ it("shows an unavailable MacBook as a disabled choice instead of omitting it", a
       .elements()
       .map((element) => element.textContent?.trim());
 
-  await expect.poll(optionLabels).toEqual(["Workers", "My MacBook unavailable"]);
+  await expect.poll(optionLabels).toEqual(["Linux Ingress", "Local"]);
   await expect
-    .element(page.getByRole("option", { name: "My MacBook unavailable" }))
+    .element(page.getByRole("option", { name: "Local" }))
     .toHaveAttribute("data-disabled");
   expect(onEnvironmentChange).not.toHaveBeenCalled();
 });

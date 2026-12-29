@@ -1,3 +1,5 @@
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import type { OwnerPlacementPolicy } from "@t3tools/contracts/settings";
 import { isOwnerWorkerHost } from "@t3tools/contracts/ownerWorkersJournal";
 import type {
@@ -20,6 +22,7 @@ export interface OwnerWorkersClientPort {
   }) => Promise<{ readonly logicalProjectId: string; readonly repoIdentity: string } | null>;
   readonly createWorkers: (
     intent: OrchestrationV2CreateWorkersInput,
+    canDispatch?: () => boolean,
   ) => Promise<OrchestrationV2WorkersOutcome>;
   readonly workerReceipt: (
     intent: OrchestrationV2CreateWorkersInput,
@@ -164,18 +167,47 @@ function accepted(
   return { status: "accepted", receipt };
 }
 
+// One budget for the whole attempt, including marker locks and journal I/O.
+// A timeout is never proof that the owner did not accept the command. Fence
+// continuations as well as releasing the UI, including after a sleeping laptop wakes.
+const sendBudgetMs = 30_000;
+async function withinSendBudget<T>(
+  registration: OwnerWorkersRegistration,
+  expired: T,
+  work: (current: () => boolean) => Promise<T>,
+): Promise<T> {
+  const deadline = DateTime.toEpochMillis(DateTime.nowUnsafe()) + sendBudgetMs;
+  return Effect.runPromise(
+    Effect.tryPromise({
+      try: async (signal) => {
+        const current = () =>
+          !signal.aborted &&
+          isCurrent(registration) &&
+          DateTime.toEpochMillis(DateTime.nowUnsafe()) < deadline;
+        const result = await work(current);
+        return current() ? result : expired;
+      },
+      catch: () => expired,
+    }).pipe(
+      Effect.orElseSucceed(() => expired),
+      Effect.timeoutOrElse({ duration: sendBudgetMs, orElse: () => Effect.succeed(expired) }),
+    ),
+  );
+}
+
 async function execute(
   port: OwnerWorkersClientPort,
   draft: OwnerWorkersDraft,
   registration: OwnerWorkersRegistration,
   recoverOnly: boolean,
+  current: () => boolean,
 ): Promise<OwnerWorkersResult> {
   const commandId = commandFor(draft.draftId);
   if (!/^[A-Za-z0-9:_%.-]{1,300}$/.test(commandId)) return blocked("invalid_draft_identity");
   // Owner port and source project may have disappeared since the draft was opened.
   // Recover the original saved authority intent, never rank a replacement.
   const previous = snapshot(await port.readIntent(draft.draftId));
-  if (!isCurrent(registration)) return blocked("owner_registration_changed");
+  if (!current()) return blocked("owner_registration_changed");
   let intent: OrchestrationV2CreateWorkersInput;
   if (previous !== null) {
     if (
@@ -196,7 +228,7 @@ async function execute(
       environmentId: draft.environmentId,
       projectId: draft.projectId,
     });
-    if (!isCurrent(registration)) return blocked("owner_registration_changed");
+    if (!current()) return blocked("owner_registration_changed");
     if (!project || !nonempty(project.logicalProjectId) || !nonempty(project.repoIdentity))
       return blocked("no_verified_project");
     intent = {
@@ -213,24 +245,25 @@ async function execute(
       intent,
     });
     const stored = await port.rememberIntent(draft.draftId, saved);
-    if (!isCurrent(registration)) return blocked("owner_registration_changed");
+    if (!current()) return blocked("owner_registration_changed");
     if (stored === "conflict" || stored === "unavailable") return blocked(stored);
     const readback = snapshot(await port.readIntent(draft.draftId));
-    if (!isCurrent(registration)) return blocked("owner_registration_changed");
+    if (!current()) return blocked("owner_registration_changed");
     if (!readback || canonical(readback) !== canonical(saved)) return blocked("intent_not_durable");
     intent = readback.intent;
   }
   // Even first attempt reads canonical history. Only positive, complete
   // not-started witness from the owner service permits the sole create RPC.
   const receipt = await port.workerReceipt(intent);
-  if (!isCurrent(registration)) return blocked("owner_registration_changed");
+  if (!current()) return blocked("owner_registration_changed");
   if (
     receipt.status !== "unavailable" ||
     receipt.reason !== "not_started" ||
     receipt.commandId !== commandId
   )
     return accepted(receipt, commandId, draft, registration);
-  const created = await port.createWorkers(intent);
+  const created = await port.createWorkers(intent, current);
+  if (!current()) return blocked("receipt_unknown");
   return accepted(created, commandId, draft, registration);
 }
 
@@ -261,6 +294,15 @@ export async function submitOwnerWorkers(
   } catch {
     return blocked("incomplete_intent");
   }
+  const policy = registration.profile?.policy;
+  if (
+    policy &&
+    (policy.macbookEnvironmentId !== draft.macbookEnvironmentId ||
+      canonical(policy.workerEnvironmentIds) !== canonical(draft.workerEnvironmentIds) ||
+      canonical(policy.heldEnvironmentIds) !== canonical(draft.heldEnvironmentIds))
+  ) {
+    return blocked("owner_policy_unavailable");
+  }
   if (draft.unsupportedContext) return blocked("attachments_or_context_unsupported");
   if (!draft.workerEnvironmentIds.length || !draft.heldEnvironmentIds.length)
     return blocked("owner_policy_unavailable");
@@ -269,15 +311,15 @@ export async function submitOwnerWorkers(
   // No local dispatch or fallback. The service also single-flights and
   // verifies immutable canonical history across devices/restarts.
   if (inFlight.has(draft.draftId)) return blocked("pending");
-  const operation = (async () => {
+  const operation = withinSendBudget(registration, blocked("receipt_unknown"), async (current) => {
     // Only the marker's locked read/compare/create witness can establish that
     // this is a fresh draft. A pre-read may race another tab or owner.
     const reserved = await marker.reserve(draft.draftId, "workers");
-    if (!isCurrent(registration)) return blocked("owner_registration_changed");
+    if (!current()) return blocked("owner_registration_changed");
     if (reserved === "conflict") return blocked("local_mode_conflict");
     if (reserved !== "created" && reserved !== "existing") return blocked("receipt_unknown");
-    return execute(port, draft, registration, reserved === "existing");
-  })().catch(() =>
+    return execute(port, draft, registration, reserved === "existing", current);
+  }).catch(() =>
     blocked(isCurrent(registration) ? "receipt_unknown" : "owner_registration_changed"),
   );
   inFlight.set(draft.draftId, operation);
@@ -308,15 +350,14 @@ export async function ownerWorkersLocalCanStart(
   // when no owner transport is provisioned. A previously marked Workers
   // draft never becomes local just because that transport disconnected.
   try {
-    const markerReservation = await marker.reserve(draftId, "macbook");
-    if (
-      !isCurrent(registration) ||
-      (markerReservation !== "created" && markerReservation !== "existing")
-    )
-      return false;
-    if (port === null) return registration.profile === undefined;
-    const reserved = await port.reserveExplicitLocal(draftId);
-    return isCurrent(registration) && reserved;
+    return await withinSendBudget(registration, false, async (current) => {
+      const markerReservation = await marker.reserve(draftId, "macbook");
+      if (!current() || (markerReservation !== "created" && markerReservation !== "existing"))
+        return false;
+      if (port === null) return registration.profile === undefined;
+      const reserved = await port.reserveExplicitLocal(draftId);
+      return current() && reserved;
+    });
   } catch {
     return false;
   }

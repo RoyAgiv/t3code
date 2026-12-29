@@ -81,6 +81,7 @@ import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import {
   isCurrentOwnerWorkersReceipt,
+  ownerWorkersProfile,
   ownerWorkersLocalCanStart,
   submitOwnerWorkers,
 } from "@t3tools/client-runtime/owner-workers-client";
@@ -500,16 +501,19 @@ export function useComposerSend(input: ComposerSendInput) {
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     let promptAtSend = detachedOverride ? detachedOverride.prompt : promptRef.current;
+    const profile = ownerWorkersProfile();
     if (
-      !ownerPlacementPolicy &&
       isLocalDraftThread &&
       draftId &&
-      (await webOwnerWorkersMarker.read(draftId)) !== "absent"
+      ((profile && profile.policy !== ownerPlacementPolicy) ||
+        (!ownerPlacementPolicy &&
+          ((await webOwnerWorkersMarker.read(draftId)) !== "absent" ||
+            ownerWorkersProfile() !== profile)))
     ) {
       toastManager.add({
         type: "warning",
-        title: m(msg("Automatic workers unavailable")),
-        description: m(msg("Resolve the original Workers draft before changing placement.")),
+        title: m(msg("Linux Ingress unavailable")),
+        description: m(msg("Resolve the original Linux Ingress draft before changing placement.")),
       });
       return;
     }
@@ -539,6 +543,7 @@ export function useComposerSend(input: ComposerSendInput) {
         const latest = useComposerDraftStore.getState().getDraftSession(draftId);
         if (
           !localAllowed ||
+          ownerWorkersProfile() !== profile ||
           !latest ||
           latest.promotedTo ||
           latest.environmentSelection !== "manual" ||
@@ -547,8 +552,8 @@ export function useComposerSend(input: ComposerSendInput) {
         ) {
           toastManager.add({
             type: "warning",
-            title: m(msg("MacBook unavailable")),
-            description: m(msg("The draft is unchanged. Resolve the Workers command first.")),
+            title: m(msg("Local unavailable")),
+            description: m(msg("The draft is unchanged. Resolve the Linux Ingress command first.")),
           });
           return;
         }
@@ -559,6 +564,12 @@ export function useComposerSend(input: ComposerSendInput) {
         if (!activeProject || !context || !promptAtSend.trim()) return;
         const finishWatching = watchComposerSendEdits(composerDraftTarget);
         sendInFlightRef.current = true;
+        const sending = toastManager.add({
+          type: "loading",
+          title: m(msg("Linux Ingress")),
+          description: m(msg("Sending…")),
+          timeout: 0,
+        });
         let result: Awaited<ReturnType<typeof submitOwnerWorkers>>;
         try {
           result = await submitOwnerWorkers(
@@ -588,22 +599,29 @@ export function useComposerSend(input: ComposerSendInput) {
           );
         } catch {
           result = { status: "blocked", reason: "receipt_unknown" };
+        } finally {
+          toastManager.close(sending);
+          sendInFlightRef.current = false;
         }
-        sendInFlightRef.current = false;
         const unchanged =
           finishWatching() === "ready" && currentRouteThreadKeyRef.current === routeThreadKey;
         if (result.status !== "accepted" || !isCurrentOwnerWorkersReceipt(result.receipt)) {
           const reason = result.status === "blocked" ? result.reason : "receipt_unknown";
           toastManager.add({
             type: "warning",
-            title: m(msg("Workers")),
+            title:
+              reason === "no_eligible_workers"
+                ? m(msg("No automatic worker is available"))
+                : reason === "not_provisioned" || reason === "owner_policy_unavailable"
+                  ? m(msg("Linux Ingress unavailable"))
+                  : m(msg("Linux Ingress")),
             description:
               reason === "pending"
                 ? m(msg("Your request is pending. Check this draft again for its thread."))
                 : reason === "attachments_or_context_unsupported"
                   ? m(
                       msg(
-                        "Send plain text from an existing checkout to use Workers. Your draft is saved.",
+                        "Send plain text from an existing checkout to use Linux Ingress. Your draft is saved.",
                       ),
                     )
                   : m(
@@ -616,6 +634,11 @@ export function useComposerSend(input: ComposerSendInput) {
         }
         const target = scopeThreadRef(result.receipt.environmentId, result.receipt.threadId);
         if (unchanged) {
+          toastManager.add({
+            type: "success",
+            title: m(msg("Linux Ingress accepted")),
+            description: result.receipt.host,
+          });
           useComposerDraftStore.getState().markDraftThreadPromoting(draftId, target);
           clearComposerDraftContent(composerDraftTarget);
           void navigate({
@@ -625,7 +648,7 @@ export function useComposerSend(input: ComposerSendInput) {
         } else {
           toastManager.add({
             type: "info",
-            title: m(msg("Workers thread accepted")),
+            title: m(msg("Linux Ingress accepted")),
             description: m(
               msg(
                 "Your edited draft was preserved. Open the existing thread; do not resend this draft.",

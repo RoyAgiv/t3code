@@ -4,6 +4,7 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import {
+  EnvironmentId,
   EventId,
   MessageId,
   ProviderThreadId,
@@ -70,6 +71,12 @@ import {
   threadWithHistory,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  registerOwnerWorkersPort,
+  type OwnerWorkersSavedIntent,
+} from "@t3tools/client-runtime/owner-workers-client";
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { openApp } from "../../test/openApp";
 import { act, stubGlobal } from "../../test/render";
 
@@ -145,6 +152,144 @@ vi.mock(import("~/lib/imageCompression"), async (original) => {
       return actual.prepareImageForAttachment(...args);
     },
   };
+});
+
+it("an explicit Local pin launches once with the selected model and retains the refused draft", async () => {
+  using _environment = installFakeEnvironment([], { platformOs: "darwin" });
+  using launch = holdRpc<OrchestrationV2ThreadLaunchInput>(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    Effect.fail(new LaunchRefused()),
+  );
+  const draftId = DraftId.make("draft-local-render-test");
+  const threadId = ThreadId.make("fixture-local-thread");
+  const drafts = useComposerDraftStore.getState();
+  drafts.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+    threadId,
+    envMode: "local",
+    workspaceExplicit: true,
+    environmentSelection: "manual",
+  });
+  try {
+    await using _app = await openApp(`/draft/${draftId}`, () => {
+      __setClientSettingsForTests({
+        ...DEFAULT_CLIENT_SETTINGS,
+        onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+        ownerPlacementPolicy: {
+          macbookEnvironmentId: ENVIRONMENT_ID,
+          workerEnvironmentIds: [EnvironmentId.make("fixture-worker")],
+          heldEnvironmentIds: [EnvironmentId.make("held")],
+        },
+      });
+    });
+    const editor = page.getByTestId("composer-editor");
+    await expect.element(editor).toBeVisible();
+    await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+    await userEvent.click(editor);
+    await insertText("Synthetic local message");
+    await page.getByRole("button", { name: "Submit message" }).click();
+    await vi.waitFor(() => expect(launch.calls).toHaveLength(1), { timeout: 4000 });
+    expect(launch.calls[0]).toMatchObject({
+      threadId,
+      projectId: PROJECT_ID,
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      initialMessage: { text: "Synthetic local message" },
+    });
+    launch.release();
+    await expect.element(editor).toHaveTextContent("Synthetic local message");
+  } finally {
+    launch.release();
+    localStorage.removeItem("t3code:owner-placement-draft:v1:" + draftId);
+  }
+});
+
+it("Linux Ingress keeps the draft on refusal, adopts the accepted thread and sends one follow-up", async () => {
+  const thread = threadWithHistory("worker-accepted", 1);
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  const draftId = DraftId.make("draft-owner-render-test");
+  const drafts = useComposerDraftStore.getState();
+  drafts.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+    threadId: ThreadId.make("reserved-draft"),
+    envMode: "local",
+    workspaceExplicit: true,
+  });
+  let saved: OwnerWorkersSavedIntent | null = null;
+  let eligible = false;
+  const create = vi.fn();
+  const local = vi.fn();
+  registerOwnerWorkersPort({
+    readIntent: async () => saved,
+    resolveProject: async () => ({ logicalProjectId: "fixture", repoIdentity: "fixture" }),
+    rememberIntent: async (_, value) => {
+      saved = value;
+      return "stored";
+    },
+    reserveExplicitLocal: local,
+    workerReceipt: async ({ commandId }) => ({
+      status: "unavailable",
+      commandId,
+      reason: eligible ? "not_started" : "no_eligible_workers",
+    }),
+    createWorkers: async (input) => {
+      create(input);
+      return {
+        status: "accepted",
+        receipt: {
+          commandId: input.commandId,
+          host: "hyde-linux-mini-m4-1",
+          environmentId: ENVIRONMENT_ID,
+          projectId: PROJECT_ID,
+          threadId: thread.id,
+        },
+      };
+    },
+  });
+  try {
+    await using _app = await openApp(`/draft/${draftId}`, () => {
+      __setClientSettingsForTests({
+        ...DEFAULT_CLIENT_SETTINGS,
+        onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+        ownerPlacementPolicy: {
+          macbookEnvironmentId: EnvironmentId.make("fixture-local"),
+          workerEnvironmentIds: [ENVIRONMENT_ID],
+          heldEnvironmentIds: [EnvironmentId.make("held")],
+        },
+      });
+    });
+    const editor = page.getByTestId("composer-editor");
+    await expect.element(editor).toBeVisible();
+    await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+    await userEvent.click(editor);
+    await insertText("Synthetic first message");
+    const send = page.getByRole("button", { name: "Submit message" });
+    await send.click();
+    await expect.element(page.getByText("No automatic worker is available")).toBeVisible();
+    expect(create).not.toHaveBeenCalled();
+    expect(editor.element().textContent).toContain("Synthetic first message");
+    eligible = true;
+    await send.click();
+    await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+    expect(create).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        commandId: "workers-" + draftId,
+        message: "Synthetic first message",
+        modelSelection: expect.objectContaining({ instanceId: "codex", model: "gpt-5.4" }),
+      }),
+    );
+    expect(local).not.toHaveBeenCalled();
+    expect(dispatchedCommands().filter((x) => x.type === "message.dispatch")).toHaveLength(0);
+    await userEvent.click(editor);
+    await insertText("Synthetic follow-up");
+    await send.click();
+    await vi.waitFor(() =>
+      expect(dispatchedCommands().filter((x) => x.type === "message.dispatch")).toMatchObject([
+        { threadId: thread.id },
+      ]),
+    );
+    expect(create).toHaveBeenCalledTimes(1);
+  } finally {
+    registerOwnerWorkersPort(null);
+    localStorage.removeItem("t3code:owner-placement-draft:v1:" + draftId);
+  }
 });
 
 it("a new draft does not load its reserved thread before the server lists it", async () => {
