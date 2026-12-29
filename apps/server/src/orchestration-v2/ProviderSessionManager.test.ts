@@ -1970,6 +1970,12 @@ it.effect.each([
 
 it.effect.each([
   { resume: "native resume", supportsNativeResume: true, minutes: 2 },
+  {
+    resume: "native resume and pending PR checks",
+    supportsNativeResume: true,
+    watched: true,
+    minutes: 2,
+  },
   { resume: "native resume and a viewer", supportsNativeResume: true, viewed: true, minutes: 8 },
   {
     resume: "native resume, its own process and a viewer",
@@ -2000,6 +2006,7 @@ it.effect.each([
     runtimeIdleTimeoutMs,
     shared = true,
     viewed,
+    watched,
     minutes,
   }) =>
     Effect.gen(function* () {
@@ -2021,11 +2028,49 @@ it.effect.each([
           providerInstanceId: modelSelection.instanceId,
           threadId,
         });
-        yield* eventSink.write({
-          events: [
-            yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
-          ],
-        });
+        const now = yield* DateTime.now;
+        const created = yield* makeThreadCreatedEvent({ idAllocator, threadId, now });
+        yield* eventSink.write({ events: [created] });
+        if (watched) {
+          const at = DateTime.formatIso(now);
+          yield* eventSink.write({
+            events: [
+              {
+                id: yield* idAllocator.allocate.event({ threadId }),
+                type: "thread.pull-request-synced",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...created.payload,
+                  pullRequests: [
+                    {
+                      host: "github.com",
+                      repository: "team/repo",
+                      number: 15,
+                      url: "https://github.com/team/repo/pull/15",
+                      source: "agent",
+                      linkedAt: at,
+                      snapshot: null,
+                      stack: null,
+                      watch: {
+                        startedAt: at,
+                        headSha: "abc123",
+                        failedChecks: [],
+                        passed: false,
+                        passedChecks: [],
+                        checksPending: true,
+                        remarksThrough: at,
+                        remarkIds: [],
+                        conflicting: false,
+                        wakes: 0,
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        }
         const runtime = yield* manager.open({
           threadId,
           providerSessionId,

@@ -1,5 +1,9 @@
 import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
-import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+import { msg, type M } from "gt-i18n";
+import type {
+  ThreadPullRequestLink,
+  ThreadPullRequestWatch,
+} from "@t3tools/contracts/threadPullRequest";
 import { graphemeCutIndex } from "@t3tools/shared/String";
 import {
   makeThreadPullRequests,
@@ -34,6 +38,30 @@ export const {
   isThreadPullRequestDismissed,
   applyThreadPullRequestLinkUpdate,
 } = makeThreadPullRequests(sourceControlClients);
+
+/** A watch can hold completion without a provider turn. Never infer required CI from a rollup. */
+export function pullRequestWatchStatus(
+  watch: Pick<
+    ThreadPullRequestWatch,
+    | "checksPending"
+    | "requiredChecksPending"
+    | "checksAwaitedSince"
+    | "awaitingApproval"
+    | "until"
+    | "headSha"
+    | "pushedAt"
+  >,
+  resolve: M,
+): string {
+  if (watch.pushedAt !== undefined || watch.checksPending === undefined || watch.headSha === null)
+    return resolve(msg("Checking PR status"));
+  if (watch.requiredChecksPending && watch.checksPending)
+    return resolve(msg("Required CI pending"));
+  if (watch.awaitingApproval?.length) return resolve(msg("Awaiting approval"));
+  if (watch.checksAwaitedSince != null) return resolve(msg("Waiting for CI to report"));
+  if (watch.checksPending) return resolve(msg("CI pending"));
+  return watch.until === "merged" ? resolve(msg("Waiting for merge")) : resolve(msg("Watching"));
+}
 
 type ProjectThread = Parameters<typeof threadPullRequestsOf>[0] & { readonly projectId: string };
 
