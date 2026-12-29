@@ -4895,6 +4895,67 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
+  it.effect.each([[6], [4, 5, 7, 8]].map((ordinals) => ({ ordinals })))(
+    "keeps unrelated holds when choosing one message after cancellation ($ordinals)",
+    ({ ordinals }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("held-after-cancellation");
+        const thread = yield* queueTestThread(threadId);
+        yield* thread.send("cancelled", "user", true);
+        for (const ordinal of ordinals) yield* thread.send(String(ordinal), "agent", false);
+        const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: runs
+            .map((run, index) => ({
+              id: EventId.make(`${threadId}:hold:${run.id}`),
+              type: "run.updated" as const,
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload:
+                index === 0
+                  ? { ...run, ordinal: 9, status: "cancelled" as const, completedAt: now }
+                  : { ...run, ordinal: ordinals[index - 1]!, queueHeld: true },
+            }))
+            .reverse(),
+        });
+        // A merged reference in plain text is not authorization to deliver or discard a message.
+        assert.equal(yield* orchestrator.resumeQueuedRuns, 0);
+        for (const ordinal of ordinals) {
+          assert.include(yield* thread.runFor(String(ordinal)), {
+            ordinal,
+            status: "queued",
+            queueHeld: true,
+          });
+        }
+        if (!ordinals.includes(8)) return;
+        const selected = yield* thread.runFor("8");
+        const command = {
+          type: "queued-run.start" as const,
+          commandId: CommandId.make(`${threadId}:send-now`),
+          threadId,
+          runId: selected.id,
+        };
+        const receipt = yield* orchestrator.dispatch(command);
+        assert.equal((yield* orchestrator.dispatch(command)).sequence, receipt.sequence);
+        assert.include(yield* thread.runFor("8"), {
+          id: selected.id,
+          status: "starting",
+          preserveQueueHoldsOnCompletion: true,
+        });
+        yield* thread.send("later", "agent", false);
+        yield* thread.end("8", "completed");
+        assert.equal(yield* orchestrator.resumeQueuedRuns, 0);
+        for (const key of ["4", "5", "7", "later"]) {
+          assert.include(yield* thread.runFor(key), { status: "queued", queueHeld: true });
+        }
+        assert.equal((yield* thread.runFor("cancelled")).status, "cancelled");
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
   it.effect("[#60350] a planned restart sends the first message once, up to three attempts", () =>
     Effect.gen(function* () {
       const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
