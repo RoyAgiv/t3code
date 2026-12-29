@@ -1024,6 +1024,9 @@ export function presentPendingBackgroundWork(
         BACKGROUND_WORK_KINDS[left.kind].order - BACKGROUND_WORK_KINDS[right.kind].order,
     );
   const [only] = items;
+  if (!waiting && items.every((item) => item.kind === "monitor" && isPullRequestWatchTask(item))) {
+    return { title: compactBackgroundWorkLabels(items, resolve)[0]!.label, items, waiting };
+  }
   if (items.length === 1 && only !== undefined) {
     const noun = resolve(BACKGROUND_WORK_KINDS[only.kind].singular);
     const named = only.label !== noun;

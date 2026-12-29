@@ -32,6 +32,7 @@ import {
   formatSelectedEffort,
   isBackgroundWorkStopPending,
   presentRunStop,
+  presentPendingBackgroundWork,
   threadRuntimeHasInterruptibleRun,
   deriveThreadPendingBackgroundTasks,
 } from "./threadExecution.ts";
@@ -506,6 +507,25 @@ describe("isBackgroundWorkStopPending", () => {
 });
 
 describe("deriveThreadPendingBackgroundTasks", () => {
+  it("does not present a passive PR watch as running work or mask an actual command", () => {
+    const watch = {
+      taskId: "pull-request-watch:github.com/team/app#7",
+      description: "Watching pull request #7",
+      kind: "monitor",
+    } as const;
+    expect(presentPendingBackgroundWork([watch])?.title).toBe(watch.description);
+    expect(presentPendingBackgroundWork([{ ...watch, awaited: true }])?.waiting).toBe(true);
+    expect(
+      presentPendingBackgroundWork([watch, { taskId: "active", kind: "command" }])?.title,
+    ).toContain("Running");
+    expect(
+      presentPendingBackgroundWork([
+        watch,
+        { ...watch, taskId: "pull-request-watch:github.com/team/lib#7" },
+      ])?.title,
+    ).toBe("Watching pull requests github.com/team/app#7 and github.com/team/lib#7");
+  });
+
   const providerInstanceId = v2Projection.thread.providerInstanceId;
   const runOf = (ordinal: number, status: string) => ({
     id: RunId.make(`run-${ordinal}`),

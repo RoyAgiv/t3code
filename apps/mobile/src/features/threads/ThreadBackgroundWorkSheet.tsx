@@ -7,7 +7,11 @@ import {
   subagentThreadTarget,
   type SubagentThreadTarget,
 } from "@t3tools/client-runtime/state/thread-subagents";
-import { pullRequestAuthorPriority } from "@t3tools/client-runtime/thread-pull-requests";
+import { RelativeTime } from "../../components/RelativeTime";
+import {
+  pullRequestAuthorPriority,
+  pullRequestWatchStatus,
+} from "@t3tools/client-runtime/thread-pull-requests";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
@@ -384,6 +388,7 @@ function WatchRow({
       : null;
   const reviewLabel =
     pr?.reviewDecision === "changes-requested" ? review?.accessibleLabel : review?.label;
+  const watch = pr === null || pr.state === "open" ? link.watch : undefined;
   const title = pr?.title ?? `${link.repository} #${link.number}`;
   return (
     <Pressable
@@ -393,6 +398,7 @@ function WatchRow({
         title,
         link.repository,
         state?.label,
+        watch && pullRequestWatchStatus(watch, m),
         conflict?.label,
         review?.accessibleLabel,
         checks
@@ -412,6 +418,12 @@ function WatchRow({
         <Text className="font-t3-medium text-sm" numberOfLines={2}>
           {title}
         </Text>
+        {watch ? (
+          <Text className="text-2xs text-foreground-muted">
+            {pullRequestWatchStatus(watch, m)} · {gt`Watch age`}{" "}
+            <RelativeTime timestamp={watch.startedAt} />
+          </Text>
+        ) : null}
         <View className="flex-row items-center gap-2">
           <PullRequestDiffStats
             additions={pr?.additions ?? 0}

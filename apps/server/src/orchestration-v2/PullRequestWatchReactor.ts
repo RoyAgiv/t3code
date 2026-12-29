@@ -84,6 +84,9 @@ const changeRequestsMergedByTool = (
 
 /** Full sweeps spend the account's shared host quota on reviews as well as CI. */
 const SWEEP_MINUTES = 2;
+// Keep the cheap two-minute rollup. Its counts can hide offsetting job changes, so
+// recheck the full detail even when no event arrived and the rollup stayed put.
+const RUNNING_DETAIL_MS = 6 * 60_000;
 const CHECKS_INTERVAL = "30 seconds";
 /** A push can target another branch, so an unchanged head cannot hold the thread forever. */
 const PUSH_GRACE_MS = 30_000;
@@ -142,6 +145,7 @@ interface LastRead {
   readonly at: number;
   readonly fingerprint: string;
   readonly inFlight: boolean;
+  readonly runningDetailDue?: number;
   readonly pendingChecks?: string;
   readonly remarksComplete: boolean;
   readonly watches: ReadonlySet<string>;
@@ -225,6 +229,7 @@ function planRead(
   last: LastRead | undefined,
   fingerprint: ProviderChangeRequestWatchFingerprint | null,
   now: number,
+  onChange: boolean,
 ): ReadPlan {
   if (last === undefined || group.targets.some((target) => !last.watches.has(watchKey(target)))) {
     return { detail: true, activity: true };
@@ -254,7 +259,13 @@ function planRead(
       activity ||
       checksDue ||
       last.status !== fingerprint.status ||
-      (last.inFlight && fingerprint.coversDetail !== true),
+      (last.inFlight &&
+        fingerprint.coversDetail !== true &&
+        (onChange ||
+          last.runningDetailDue === undefined ||
+          now >= last.runningDetailDue ||
+          now < last.runningDetailDue - RUNNING_DETAIL_MS ||
+          last.fingerprint !== group.fingerprint)),
     activity,
   };
 }
@@ -285,6 +296,7 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.awaitingBaseline === right.awaitingBaseline &&
     left.checksAwaitedSince === right.checksAwaitedSince &&
     left.checksPending === right.checksPending &&
+    left.requiredChecksPending === right.requiredChecksPending &&
     left.checksExpected === right.checksExpected &&
     left.until === right.until
   );
@@ -703,10 +715,11 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const readGroup = Effect.fn("PullRequestWatchReactor.readGroup")(function* (
     group: WatchGroup,
     fingerprint: ProviderChangeRequestWatchFingerprint | null,
+    onChange = false,
   ) {
     const now = yield* Clock.currentTimeMillis;
     const last = lastReads.get(group.key);
-    const plan = planRead(group, last, fingerprint, now);
+    const plan = planRead(group, last, fingerprint, now, onChange);
     if (!plan.detail) return;
     const newWatch =
       last === undefined || group.targets.some((target) => !last.watches.has(watchKey(target)));
@@ -882,6 +895,14 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
         detail.mergeability === "unknown" ||
         running ||
         detail.checks.some((check) => check.status === "action-required" && !check.placeholder),
+      ...(running &&
+        detail.provider === "github" &&
+        detail.headSha !== undefined &&
+        detail.mergeability !== "unknown" &&
+        fingerprint !== null &&
+        !detail.checks.some((check) => check.placeholder || check.status === "action-required") && {
+          runningDetailDue: now + RUNNING_DETAIL_MS,
+        }),
       ...(running &&
         pullRequests.pollsChecks(detail.provider) && {
           pendingChecks: checksFingerprint(detail.checks),
@@ -1070,7 +1091,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
             fingerprint === "paused"
               ? endMergedSnapshots(group).pipe(Effect.asVoid)
               : reads.withPermit(
-                  readGroup(group, fingerprint).pipe(
+                  readGroup(group, fingerprint, trigger !== "sweep").pipe(
                     Effect.catchCause(
                       logFailure("pull request watch check failed", { pullRequest: group.key }),
                     ),

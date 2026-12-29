@@ -1,3 +1,4 @@
+import { mSource } from "gt-i18n";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type {
   ThreadPullRequestLink,
@@ -14,6 +15,7 @@ import {
   linkedPullRequestMenuTitle,
   openFirstPullRequestListLines,
   pullRequestListLines,
+  pullRequestWatchStatus,
   selectInlineLinkedPullRequests,
   threadPullRequestSearchTerms,
   resolveThreadCurrentPullRequest,
@@ -497,4 +499,24 @@ describe("linkedPullRequestMenuIcon, linkedPullRequestMenuTitle, and truncateEnd
     expect(truncateEnd("abc🇺🇸def", 6)).toBe("abc…");
     expect(truncateEnd("cafe\u0301 test", 5)).toBe("caf…");
   });
+});
+
+it("only labels required CI on a confirmed head and distinguishes human and merge waits", () => {
+  const status = (watch: Parameters<typeof pullRequestWatchStatus>[0]) =>
+    pullRequestWatchStatus(watch, mSource);
+  const active = { headSha: "abc", checksPending: true, requiredChecksPending: true } as const;
+  expect(status(active)).toBe("Required CI pending");
+  expect(status({ ...active, pushedAt: "2026-10-03T00:00:00Z" })).toBe("Checking PR status");
+  expect(status({ ...active, headSha: null })).toBe("Checking PR status");
+  expect(status({ headSha: "abc", checksPending: true })).toBe("CI pending");
+  expect(
+    status({ headSha: "abc", checksPending: true, checksAwaitedSince: "2026-10-03T00:00:00Z" }),
+  ).toBe("Waiting for CI to report");
+  expect(status({ headSha: "abc", checksPending: false, awaitingApproval: ["build"] })).toBe(
+    "Awaiting approval",
+  );
+  expect(status({ headSha: "abc", checksPending: false, until: "merged" })).toBe(
+    "Waiting for merge",
+  );
+  expect(status({ headSha: "abc", checksPending: false })).toBe("Watching");
 });

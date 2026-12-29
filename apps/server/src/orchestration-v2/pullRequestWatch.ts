@@ -491,6 +491,10 @@ export function evaluatePullRequestWatch(
         }),
       checksAwaitedSince,
       checksPending,
+      ...(detail.headSha !== undefined &&
+        required.some((check) => check.status === "pending") && {
+          requiredChecksPending: true as const,
+        }),
       ...(checksExpected && { checksExpected }),
       ...(watch.until !== undefined && { until: watch.until }),
     },

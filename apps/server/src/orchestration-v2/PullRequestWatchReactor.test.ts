@@ -717,6 +717,8 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         });
       yield* watch(true, "start");
 
+      let reads = 0;
+      let probes = 0;
       let remainingStatus: "pending" | "action-required" | "success" = initialStatus;
       const approval = initialStatus === "action-required";
       const runUrl = "https://github.com/pingdotgg/t3code/actions/runs/123";
@@ -725,23 +727,30 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         NodeCrypto.layer,
         layerWatchSource({
           // GitHub's check rollup can stay unchanged while gated workflows have no jobs.
-          watchFingerprint: () => Effect.succeed({ status: "unchanged", remarks: "" }),
+          watchFingerprint: () =>
+            Effect.sync(() => {
+              probes++;
+              return { status: "unchanged", remarks: "" };
+            }),
           detail: () =>
-            Effect.sync(() => ({
-              ...watchedPullRequestDetail({
-                projectId,
-                number: 12,
-                at: "2026-10-02T12:00:00.000Z",
-              }),
-              headSha: "ad70160aaa",
-              checks: ["lint", "test"].map((name) => ({
-                name,
-                status: name === "test" ? remainingStatus : ("success" as const),
-                description: null,
-                url: name === "test" ? `${runUrl}/job/7` : null,
-                required: name === "lint",
-              })),
-            })),
+            Effect.sync(() => {
+              reads++;
+              return {
+                ...watchedPullRequestDetail({
+                  projectId,
+                  number: 12,
+                  at: "2026-10-02T12:00:00.000Z",
+                }),
+                headSha: "ad70160aaa",
+                checks: ["lint", "test"].map((name) => ({
+                  name,
+                  status: name === "test" ? remainingStatus : ("success" as const),
+                  description: null,
+                  url: name === "test" ? `${runUrl}/job/7` : null,
+                  required: name === "lint",
+                })),
+              };
+            }),
           activity: () =>
             Effect.succeed({
               comments: [],
@@ -761,10 +770,16 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
       yield* reactor.sweep;
       yield* worker.drain();
-      yield* TestClock.adjust("10 minutes");
-      yield* reactor.sweep;
+      // An unchanged rollup can hide a required job swap or a workflow awaiting approval.
+      for (let i = 0; i < 15; i++) {
+        yield* TestClock.adjust("2 minutes");
+        yield* reactor.sweep;
+      }
+
       yield* worker.drain();
       assert.deepEqual(yield* summaries, initial);
+      assert.equal(probes, 16);
+      assert.equal(reads, approval ? 16 : 6);
 
       assert.deepEqual(
         (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.[
@@ -1029,9 +1044,9 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                 reviewThreads: [],
                 commits: [],
               }),
-            // A fresh fingerprint every time, so every pass reads the detail.
+            // A check-suite event can arrive without changing the rollup counts.
             watchFingerprint: () =>
-              Effect.sync(() => ({ status: String(++fingerprints), remarks: "" })),
+              Effect.sync(() => ({ status: String(Math.max(2, ++fingerprints)), remarks: "" })),
             invalidate: () => Effect.void,
             changes: () =>
               Effect.gen(function* () {
@@ -1128,9 +1143,11 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         yield* reactor.sweep;
         assert.equal((yield* watch)?.headSha, headSha);
         assert.isTrue((yield* watch)?.checksPending);
+        assert.isTrue((yield* watch)?.requiredChecksPending);
 
         // A push to another branch will never change this pull request's head.
         yield* push("pr-watch-other-branch");
+        assert.isUndefined((yield* watch)?.requiredChecksPending);
         checks = [
           { name: "lint", status: "success", description: null, url: null, required: true },
         ];

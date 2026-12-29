@@ -20,7 +20,11 @@ import {
   type SubagentThreadTarget,
   subagentThreadTarget,
 } from "@t3tools/client-runtime/state/thread-subagents";
-import { pullRequestAuthorPriority } from "@t3tools/client-runtime/thread-pull-requests";
+import { RelativeTimeText } from "../../ui/RelativeTimeText.tsx";
+import {
+  pullRequestAuthorPriority,
+  pullRequestWatchStatus,
+} from "@t3tools/client-runtime/thread-pull-requests";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
@@ -454,6 +458,14 @@ const WatchRow = memo(function WatchRow(props: {
         <Text fontSize={14} fontWeight="medium" color={theme.foreground} numberOfLines={2}>
           {pr?.title ?? `${link.repository} #${link.number}`}
         </Text>
+        {link.watch && (pr === null || open) ? (
+          <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <Text fontSize={11} color={theme.muted}>
+              {pullRequestWatchStatus(link.watch, m)} · {m(msg("Watch age"))}
+            </Text>
+            <RelativeTimeText timestamp={link.watch.startedAt} fontSize={11} color={theme.muted} />
+          </View>
+        ) : null}
         <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <DiffStats additions={pr?.additions ?? 0} deletions={pr?.deletions ?? 0} />
           {props.showRepository && pr !== null ? (

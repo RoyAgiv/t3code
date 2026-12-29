@@ -1205,6 +1205,29 @@ The guide gains a section called Failed checks.
     assert.equal(pushed.next.wakes, 1);
   });
 
+  it("only marks pending required jobs for their observed head", () => {
+    const required = { ...check("build", "pending"), required: true };
+    const first = evaluatePullRequestWatch(watch(), detail({ checks: [required] }), noRemarks);
+    assert.isTrue(first.next.requiredChecksPending);
+    const moved = evaluatePullRequestWatch(
+      first.next,
+      detail({ headSha: "bbbbbbbbbb" }),
+      noRemarks,
+    );
+    assert.isTrue(moved.next.checksPending);
+    assert.isUndefined(moved.next.requiredChecksPending);
+    const placeholder = evaluatePullRequestWatch(
+      first.next,
+      detail({ checks: [{ ...required, placeholder: true }] }),
+      noRemarks,
+    );
+    assert.isUndefined(placeholder.next.requiredChecksPending);
+    const { headSha: _head, ...unconfirmed } = detail({ checks: [required] });
+    assert.isUndefined(
+      evaluatePullRequestWatch(first.next, unconfirmed, noRemarks).next.requiredChecksPending,
+    );
+  });
+
   const anHourLater = (
     first: ThreadPullRequestWatch,
     read: Detail,

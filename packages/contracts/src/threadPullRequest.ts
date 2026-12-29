@@ -129,6 +129,8 @@ export const ThreadPullRequestWatch = Schema.Struct({
    * watch keep its thread waiting; absent on watches not read since it existed.
    */
   checksPending: Schema.optional(Schema.Boolean),
+  /** A named head had at least one pending check explicitly marked required by the host. */
+  requiredChecksPending: Schema.optional(Schema.Literal(true)),
   /**
    * Checks were running before a push, so none showing up on the new head is news on any host.
    * Unset once a check shows up or the agent is told.

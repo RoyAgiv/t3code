@@ -1224,7 +1224,7 @@ const withoutChecksAnswer = (
   watch: ThreadPullRequestWatch,
   pushedAt?: string,
 ): ThreadPullRequestWatch => {
-  const { checksPending: _answer, ...rest } = watch;
+  const { checksPending: _answer, requiredChecksPending: _required, ...rest } = watch;
   return {
     ...rest,
     ...(pullRequestWatchChecksRunning(watch) && { checksExpected: true }),
