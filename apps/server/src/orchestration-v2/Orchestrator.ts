@@ -4419,6 +4419,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     completed: OrchestrationV2Run,
   ) {
+    if (completed.preserveQueueHoldsOnCompletion === true) return;
     const held = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (held.length === 0) return;
     const projection = yield* projectionStore.getThreadRecords(
@@ -20373,7 +20374,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const now = yield* DateTime.now;
         // A turn-end capture can defer the start; the selected message stays next in line.
         const moved = selectedRun === undefined ? [] : moveQueuedRun(runs, selectedRun, "first");
+        const preserveHolds =
+          selectedRun !== undefined &&
+          queued.some((run) => run.id !== selectedRun.id && run.queueHeld === true);
         for (const run of queued) {
+          // Send now selects one message. A position change must not resume a paused sibling.
+          const movedRun = moved.find(({ id }) => id === run.id);
+          const release = selectedRun === undefined || selectedRun.id === run.id;
+          if (!release && movedRun === undefined) continue;
+          const positioned = movedRun ?? run;
           yield* emit(
             events,
             command,
@@ -20383,7 +20392,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...(moved.find(({ id }) => id === run.id) ?? run), queueHeld: false },
+            payload: release
+              ? {
+                  ...positioned,
+                  queueHeld: false,
+                  ...((preserveHolds || positioned.preserveQueueHoldsOnCompletion) && {
+                    preserveQueueHoldsOnCompletion: preserveHolds,
+                  }),
+                }
+              : positioned,
           });
         }
         if (queued.length === 0) {
