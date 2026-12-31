@@ -1682,6 +1682,102 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     }),
   );
 
+  it.effect("cancels held obsolete PR wakes on terminal snapshot without admitting another run", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const { threadId, key, watch } = yield* createWatchedThread("terminal-held");
+      const send = (name: string) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}-${name}`),
+          threadId,
+          messageId: MessageId.make(`${threadId}-${name}`),
+          text: name,
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+        });
+      const runOf = (name: string) =>
+        Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+          runs.find((run) => run.userMessageId === `${threadId}-${name}`),
+        );
+      const notice = (name: string, terminal: boolean) =>
+        orchestrator.dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make(`${threadId}-${name}`),
+          threadId,
+          ...key,
+          startedAt: watch.startedAt,
+          watch: terminal
+            ? null
+            : { ...watch, headSha: "aaaaaaaaaa", checksPending: false, wakes: 1 },
+          wake: {
+            messageId: MessageId.make(`${threadId}-${name}`),
+            text: terminal ? "PR merged" : "Checks passed",
+            notification: {
+              source: { kind: "monitor" as const },
+              outcome: "updated" as const,
+              summary: terminal ? "#7: merged" : "#7: checks passed",
+            },
+          },
+        });
+
+      yield* send("work");
+      yield* notice("old", false);
+      yield* send("manual");
+      yield* notice("final", true);
+      const old = (yield* runOf("old"))!;
+      const manual = (yield* runOf("manual"))!;
+      const last = (yield* runOf("final"))!;
+      assert.equal(old.status, "queued");
+      assert.equal(last.status, "queued");
+      const now = yield* DateTime.now;
+      yield* eventSink.commitCommand({
+        commandId: CommandId.make(`${threadId}-hold`),
+        threadId,
+        commandType: "provider-runtime.reconcile",
+        acceptedAt: now,
+        events: [old, manual, last].map((run) => ({
+          id: EventId.make(`${threadId}-hold-${run.id}`),
+          type: "run.updated" as const,
+          threadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...run, queueHeld: true },
+        })),
+        effects: [],
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request-link.sync",
+        commandId: CommandId.make(`${threadId}-terminal`),
+        threadId,
+        ...key,
+        snapshot: {
+          state: "merged",
+          title: "Watched pull request",
+          headBranch: "feature",
+          baseBranch: "main",
+          isDraft: false,
+          updatedAt: null,
+          syncedAt: DateTime.formatIso(now),
+        },
+        stack: null,
+      });
+      assert.equal((yield* runOf("old"))?.status, "cancelled");
+      assert.equal((yield* runOf("manual"))?.status, "queued");
+      assert.equal((yield* runOf("manual"))?.queueHeld, true);
+      assert.equal((yield* runOf("final"))?.status, "queued");
+      assert.equal((yield* runOf("final"))?.queueHeld, true);
+      // The old message and exact run remain in history; no provider turn was started for it.
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.isTrue(after.messages.some((message) => message.id === old.userMessageId));
+      assert.equal(after.runs.filter((run) => run.status === "starting").length, 1);
+    }),
+  );
+
   it.effect("holds a wake queued before a push until the watch reads the new head", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

@@ -1634,6 +1634,32 @@ function isStalePullRequestWatchWake(
   );
 }
 
+// A terminal snapshot supersedes earlier monitor wakes even when their queue is held or
+// another turn is active. Never infer a PR from message text. Keep a final notice and
+// any wake that also contains news for a current PR; normal delivery trims stale sections.
+function isSupersededTerminalPullRequestWake(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
+  run: OrchestrationV2Run,
+): boolean {
+  if (run.status !== "queued") return false;
+  const stamps = monitorPullRequestStamps(
+    projection.messages.find((message) => message.id === run.userMessageId)?.notification?.source,
+  );
+  return (
+    stamps.length > 0 &&
+    stamps.every(
+      (stamp) =>
+        stamp.watchEnded !== true &&
+        threadPullRequestsOf(projection.thread).some(
+          (link) =>
+            link.source !== "stack-dismissed" &&
+            threadPullRequestKeysEqual(link, stamp) &&
+            pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt),
+        ),
+    )
+  );
+}
+
 /**
  * A queued wake covering several pull requests, rebuilt from the ones still current, or
  * undefined when it needs no change.
@@ -3241,6 +3267,58 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* writeSystemEvents(cancellations);
     return true;
   });
+
+  // The caller holds the thread command lock. This is cleanup, not queue admission:
+  // held monitor wakes are cancelled by durable run/node events without releasing any hold.
+  const cancelSupersededTerminalPullRequestWakes = Effect.fn(
+    "Orchestrator.cancelSupersededTerminalPullRequestWakes",
+  )(function* (threadId: ThreadId) {
+    const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+      runStatuses: ["queued"],
+    });
+    if (
+      runs.length === 0 ||
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      (thread.handoff !== undefined && thread.handoff.state !== "failed") ||
+      !threadPullRequestsOf(thread).some(
+        (link) => link.snapshot?.state === "merged" || link.snapshot?.state === "closed",
+      )
+    ) {
+      return;
+    }
+    const projection = yield* readCommandProjection(threadId, {
+      omitOlderCompletedRuns: true,
+      keepRunIds: [],
+    });
+    const stale = projection.runs.filter((run) =>
+      isSupersededTerminalPullRequestWake(projection, run),
+    );
+    if (stale.length === 0) return;
+    const now = yield* DateTime.now;
+    yield* writeSystemEvents(
+      stale.flatMap((run) =>
+        queuedRunCancellationEvents(
+          projection,
+          run,
+          now,
+          latestExecutedRun(projection.runs)?.completedAt,
+        ),
+      ),
+    );
+  });
+
+  const pruneTerminalPullRequestWakes = (threadId: ThreadId) =>
+    cancelSupersededTerminalPullRequestWakes(threadId).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Failed to cancel superseded terminal pull request wakes", {
+              threadId,
+              cause,
+            }),
+      ),
+    );
 
   const changesProviderThread = (
     thread: OrchestrationV2AppThread,
@@ -4891,9 +4969,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let resumed = 0;
     for (const threadId of threadIds) {
       const resumedThread = yield* Effect.gen(function* () {
-        if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
-        yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
-        return true;
+        return yield* threadDispatch.withLock(
+          threadId,
+          Effect.gen(function* () {
+            yield* pruneTerminalPullRequestWakes(threadId);
+            if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
+            yield* startNextQueuedRun(threadId);
+            return true;
+          }),
+        );
       }).pipe(
         Effect.catch((cause) =>
           Effect.logWarning("Failed to resume queued V2 run after recovery", {
@@ -21401,6 +21485,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, { latestRunEnded: true }),
       );
+    }
+
+    // A terminal PR snapshot can arrive while a provider turn is active or every queued
+    // run is held. The ordinary start gate must not strand stale monitor wakes in those cases.
+    if (
+      command.type === "thread.pull-request-link.sync" ||
+      command.type === "thread.pull-request-watch.sync" ||
+      command.type === "thread.pull-request.sync"
+    ) {
+      yield* pruneTerminalPullRequestWakes(command.threadId);
     }
 
     // A read after a push releases the wakes held for it, as does a stopped or unlinked watch. The
